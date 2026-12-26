@@ -236,9 +236,9 @@ Contract/Requirement projectId → 시연 seed → Gmail 상대 1개·Slack chan
 
 Git 탐색 서브 에이전트(`POST /api/projects/{id}/git/ask`)와 Slack 파일의 S3 원본
 저장(`ProjectMaterial.storageKey`)을 추가했다. `SourceChannel`에 `GITHUB`이 늘었다.
-레포 연결은 OAuth가 아니라 서버 `GITHUB_TOKEN`(PAT)으로 clone하며, source-link의
-`repoFullName`("owner/repo")만 있으면 된다. 워크스페이스는 질문마다 얕게 clone하고
-답변 후 지운다 — 캐시하지 않는다. S3는 버킷 미설정 시 조용히 건너뛴다.
+공개 저장소는 source-link의 `repoFullName`("owner/repo")으로 연결한다.
+비공개 저장소는 소유자가 `POST /api/github/connect`로 등록한 개인 접근 토큰을 사용한다.
+질문마다 임시 작업 디렉터리에 최신 버전을 내려받고 답변 후 지운다. S3는 버킷 미설정 시 저장을 건너뛴다.
 
 완료: Gmail/Slack 첨부의 PDF·이미지 OCR, PDF/DOCX/텍스트 추출,
 `ProjectMaterial.extractedText` 저장과 DeepSeek 자료 분류 연결.

@@ -50,8 +50,8 @@ resource "aws_secretsmanager_secret" "integration_token_key" {
   recovery_window_in_days = 0
 }
 
-# 사용자가 자기 PAT를 등록하지 않았을 때 쓰는 기본 토큰이다. 비워두면 공개
-# 저장소만 clone된다.
+# 기존 환경의 비밀 리소스를 삭제하지 않기 위해 정의를 유지한다.
+# 런타임 역할과 App Runner 환경에는 공용 토큰을 연결하지 않는다.
 resource "aws_secretsmanager_secret" "github_token" {
   name                    = "${var.service_name}/github-token"
   recovery_window_in_days = 0
