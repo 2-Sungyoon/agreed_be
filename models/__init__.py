@@ -1,4 +1,4 @@
-from models.contract import Contract
+from models.contract import Contract, ContractPreview
 from models.analysis_run import AnalysisRun
 from models.client_request import ClientRequest
 from models.integration import IntegrationConnection
@@ -16,6 +16,7 @@ DOCUMENT_MODELS = [
     User,
     Session,
     Contract,
+    ContractPreview,
     Project,
     ProjectSourceLink,
     SourceMessage,
@@ -29,6 +30,7 @@ DOCUMENT_MODELS = [
 
 __all__ = [
     "Contract",
+    "ContractPreview",
     "Project",
     "ProjectSourceLink",
     "SourceMessage",

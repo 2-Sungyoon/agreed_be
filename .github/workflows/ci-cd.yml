@@ -18,6 +18,16 @@ jobs:
   test:
     name: Python tests and OpenAPI check
     runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 })'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v4
 
@@ -31,7 +41,9 @@ jobs:
       - name: Compile
         run: python -m compileall -q app core infra models scripts
 
-      - name: Unit tests
+      - name: Unit and MongoDB integration tests
+        env:
+          AGREED_TEST_MONGO_PORT: "27017"
         run: python -m unittest discover -s tests -v
 
       - name: OpenAPI smoke test
@@ -44,6 +56,10 @@ jobs:
               "/api/health",
               "/api/auth/demo-session",
               "/api/projects",
+              "/api/contract/preview",
+              "/api/contract/apply",
+              "/api/projects/{project_id}/contract/preview",
+              "/api/projects/{project_id}/contract/apply",
               "/api/projects/{project_id}/source-links/{source_link_id}/sync",
           }
           missing = required.difference(paths)

@@ -20,14 +20,14 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.slack import SAFE_INLINE_IMAGE_TYPES
 from app.auth import get_current_user
+from app.contract_review import ApplyRequest, ContractReview, PreviewRequest
 from app.integration_store import (
     access_token, github_connection, latest_gmail_connection, slack_connection,
 )
-from app.public_data import public_material, public_project
+from app.public_data import public_contract, public_material, public_project
 from app.requirement_sync import sync_requirements_from_requests
 from app.response import fail, ok
 from core.channel_data import RawEmail
-from core.contract_ops import apply_to_contract, diff_contract
 from core.domain import ContractState
 from core.project_data import (
     DevelopmentStatus, DocumentType, ProcessingStatus, ProjectSort, ProjectStatus,
@@ -51,7 +51,7 @@ from infra.security.provider_tokens import TokenEncryptionError
 from infra.storage.s3 import get_object, has_s3, put_object
 from models import (
     AnalysisRun, ClientRequest, Contract, Project, ProjectMaterial,
-    ProjectSourceLink, Requirement, SourceMessage, TicketDecision,
+    ProjectSourceLink, SourceMessage, TicketDecision,
 )
 from models.client_request import public_client_request, ticket_code
 from models.integration import IntegrationConnection
@@ -132,10 +132,6 @@ class SourceLinkRequest(BaseModel):
 
 class GitAskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
-
-
-class ContractApplyRequest(BaseModel):
-    requirementId: PydanticObjectId
 
 
 class MaterialDiscoveryRequest(BaseModel):
@@ -1550,10 +1546,9 @@ async def project_contract(project_id: PydanticObjectId, current_user: User | No
     project, error = await _project_or_404(project_id, current_user)
     if error:
         return error
-    contract = await Contract.find(Contract.ownerId == current_user.id, Contract.projectId == project.id).sort(-Contract.version).first_or_none()
+    contract = await ContractReview(current_user.id, project.id).current()
     if contract is None:
         return fail("등록된 계약이 없습니다.", 404)
-    from app.public_data import public_contract
     return ok(public_contract(contract))
 
 
@@ -1562,41 +1557,38 @@ async def create_project_contract(project_id: PydanticObjectId, body: ContractSt
     project, error = await _project_or_404(project_id, current_user)
     if error:
         return error
-    current = await Contract.find_one(Contract.ownerId == current_user.id, Contract.projectId == project.id, Contract.version == 1)
+    current = await ContractReview(current_user.id, project.id).current()
     if current is not None:
         return fail("이미 등록된 계약이 있습니다.", 409)
     if body.version != 1 or body.appliedRequirementId is not None:
         return fail("최초 계약은 1버전으로 등록해 주세요.")
     contract = Contract(**body.model_dump(), ownerId=current_user.id, projectId=project.id)
-    await contract.insert()
-    return ok(__import__("app.public_data", fromlist=["public_contract"]).public_contract(contract))
+    try:
+        await contract.insert()
+    except DuplicateKeyError:
+        return fail("이미 등록된 계약이 있습니다.", 409)
+    return ok(public_contract(contract))
 
 
-@router.post("/projects/{project_id}/contract/apply", tags=["agreement"])
-async def apply_project_contract(project_id: PydanticObjectId, body: ContractApplyRequest, current_user: User | None = Depends(get_current_user)):
+@router.post("/projects/{project_id}/contract/preview", tags=["agreement"])
+async def preview_project_contract(
+    project_id: PydanticObjectId,
+    body: PreviewRequest,
+    current_user: User | None = Depends(get_current_user),
+):
     project, error = await _project_or_404(project_id, current_user)
     if error:
         return error
-    requirement = await Requirement.find_one(Requirement.id == body.requirementId, Requirement.ownerId == current_user.id, Requirement.projectId == project.id)
-    if requirement is None:
-        return fail("해당 요구사항을 찾을 수 없습니다.", 404)
-    contract = await Contract.find(Contract.ownerId == current_user.id, Contract.projectId == project.id).sort(-Contract.version).first_or_none()
-    if contract is None:
-        return fail("등록된 계약이 없습니다.", 404)
-    applied = await Contract.find_one(Contract.ownerId == current_user.id, Contract.projectId == project.id, Contract.appliedRequirementId == str(body.requirementId))
-    if applied:
-        previous = await Contract.find_one(Contract.ownerId == current_user.id, Contract.projectId == project.id, Contract.version == applied.version - 1)
-        if previous:
-            from app.public_data import public_contract
-            return ok({"contract": public_contract(applied), "diff": diff_contract(previous, applied)})
-    try:
-        next_state = apply_to_contract(contract, requirement, str(requirement.id))
-    except ValueError as exc:
-        return fail(str(exc))
-    next_contract = Contract(**next_state.model_dump(), ownerId=current_user.id, projectId=project.id)
-    try:
-        await next_contract.insert()
-    except DuplicateKeyError:
-        return fail("계약이 동시에 변경됐습니다. 다시 시도해 주세요.", 409)
-    from app.public_data import public_contract
-    return ok({"contract": public_contract(next_contract), "diff": diff_contract(contract, next_state)})
+    return await ContractReview(current_user.id, project.id).review(body)
+
+
+@router.post("/projects/{project_id}/contract/apply", tags=["agreement"])
+async def apply_project_contract(
+    project_id: PydanticObjectId,
+    body: ApplyRequest,
+    current_user: User | None = Depends(get_current_user),
+):
+    project, error = await _project_or_404(project_id, current_user)
+    if error:
+        return error
+    return await ContractReview(current_user.id, project.id).review(body)

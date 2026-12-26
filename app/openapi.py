@@ -53,7 +53,8 @@ API가 많아 보이지만 **네 묶음**입니다. 위에서 아래로 한 방�
 8. GET  /api/projects/{id}/requests                 3색 판정 카드 확인
 9. GET  /api/projects/{id}/requirements             빨강 판정에서 생긴 요구사항
 10. POST /api/projects/{id}/requirements/{rid}/transition   사람이 '합의'로 올림
-11. POST /api/projects/{id}/contract/apply          계약 버전 N+1
+11. POST /api/projects/{id}/contract/preview        변경분 확인과 승인 토큰 발급 (10분)
+12. POST /api/projects/{id}/contract/apply          계약 버전 N+1
 ```
 
 5번을 건너뛰면 대조할 계약이 없어 판정이 전부 주황으로 나옵니다.
@@ -216,7 +217,9 @@ OPENAPI_TAGS = [
             "빨강(`EXTRA_REQUEST`) 판정에서 승격된 요구사항의 합의 흐름과 계약 반영입니다. "
             "상태 전이는 규칙이라 코드가 검증하고, AI는 '합의'·'완료'·'거절'을 제안할 수 "
             "없습니다. **계약을 바꾸는 통로는 `/contract/apply` 하나뿐**이며 그 안에 "
-            "합의 여부 검사가 있습니다. 같은 요구사항을 다시 반영해도 한 번만 적용됩니다."
+            "합의 여부 검사가 있습니다. 먼저 `/contract/preview`에 `requirementId`를 보낸 뒤 "
+            "변경분을 확인하고 10분 내에 같은 ID, `expectedVersion`, `approvalToken`을 "
+            "함께 제출하세요. 409라면 새로 확인하세요. 동일한 승인 재전송은 한 번만 반영됩니다."
         ),
     },
     {
@@ -272,6 +275,7 @@ _ERROR_STATUS_BY_OPERATION: dict[tuple[str, str], tuple[int, ...]] = {
     ("/api/analyze", "post"): (400, 401, 422, 500),
     ("/api/contract", "get"): (401, 404),
     ("/api/contract", "post"): (400, 401, 409, 422),
+    ("/api/contract/preview", "post"): (400, 401, 404, 409, 422),
     ("/api/contract/apply", "post"): (400, 401, 404, 409, 422, 500),
     ("/api/email/status", "get"): (401,),
     ("/api/email/connect", "get"): (401, 500),
@@ -310,7 +314,8 @@ _ERROR_STATUS_BY_OPERATION: dict[tuple[str, str], tuple[int, ...]] = {
     ("/api/projects/{project_id}/requirements", "get"): (401, 404, 422),
     ("/api/projects/{project_id}/contract", "get"): (401, 404, 422),
     ("/api/projects/{project_id}/contract", "post"): (400, 401, 404, 409, 422),
-    ("/api/projects/{project_id}/contract/apply", "post"): (400, 401, 404, 409, 422),
+    ("/api/projects/{project_id}/contract/preview", "post"): (400, 401, 404, 409, 422),
+    ("/api/projects/{project_id}/contract/apply", "post"): (400, 401, 404, 409, 422, 500),
     ("/api/projects/{project_id}/requirements/{requirement_id}/transition", "post"): (400, 401, 404, 422),
 }
 
@@ -334,6 +339,7 @@ _SUMMARY_BY_OPERATION = {
     ("/api/analyze", "post"): "대화에서 요구사항 추출",
     ("/api/contract", "get"): "현재 계약 조회",
     ("/api/contract", "post"): "최초 계약 등록",
+    ("/api/contract/preview", "post"): "계약 변경분 미리보기와 승인 토큰 발급",
     ("/api/contract/apply", "post"): "합의된 요구사항을 계약에 반영",
     ("/api/email/status", "get"): "Gmail 연동 상태 조회",
     ("/api/email/connect", "get"): "Gmail OAuth 시작",
@@ -375,6 +381,7 @@ _SUMMARY_BY_OPERATION = {
     ("/api/projects/{project_id}/requirements", "get"): "프로젝트 요구사항 조회",
     ("/api/projects/{project_id}/contract", "get"): "프로젝트 계약 조회",
     ("/api/projects/{project_id}/contract", "post"): "프로젝트 최초 계약 등록",
+    ("/api/projects/{project_id}/contract/preview", "post"): "계약 변경분 미리보기와 승인 토큰 발급",
     ("/api/projects/{project_id}/contract/apply", "post"): "프로젝트 계약 반영",
     ("/api/projects/{project_id}/requirements/{requirement_id}/transition", "post"): "프로젝트 요구사항 전이",
 }

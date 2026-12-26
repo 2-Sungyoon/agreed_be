@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo import AsyncMongoClient
+from pymongo.errors import OperationFailure
 
 from app.api import (
     analyze, auth, contract, email, github, projects, requirement_analysis, requirements, slack,
@@ -52,20 +53,25 @@ async def lifespan(_: FastAPI):
     client = AsyncMongoClient(MONGODB_URL, serverSelectionTimeoutMS=3000)
     try:
         database = client[MONGODB_DB]
-        # projectId 도입으로 계약 unique key가 owner 전역에서 project 범위로 바뀌었다.
-        # 기존 인덱스만 제거하고 데이터는 건드리지 않는다. 새 인덱스는 init_beanie가 만든다.
+        # 새 고유 인덱스 생성에 성공한 뒤 기존의 더 넓은 제약만 해제한다.
+        await init_beanie(database=database, document_models=DOCUMENT_MODELS)
         contracts = database[Contract.Settings.name]
         existing_indexes = await (await contracts.list_indexes()).to_list()
-        legacy_keys = {
-            ("ownerId", "version"),
-            ("ownerId", "appliedRequirementId"),
+        legacy_indexes = {
+            "ownerId_1_version_1": ("ownerId", "version"),
+            "ownerId_1_appliedRequirementId_1": ("ownerId", "appliedRequirementId"),
         }
         for index in existing_indexes:
-            key = tuple(index.get("key", {}).keys())
-            partial = index.get("partialFilterExpression", {})
-            if key in legacy_keys and "projectId" not in partial and index.get("name"):
+            key = tuple(index["key"])
+            if not index.get("unique") or legacy_indexes.get(index["name"]) != key:
+                continue
+            if "projectId" in index.get("partialFilterExpression", {}):
+                continue
+            try:
                 await contracts.drop_index(index["name"])
-        await init_beanie(database=database, document_models=DOCUMENT_MODELS)
+            except OperationFailure as error:
+                if error.code != 27:  # 다른 서버가 먼저 정리한 경우만 허용한다.
+                    raise
     except Exception as error:
         # Atlas URI에는 비밀번호가 포함될 수 있으므로 연결 문자열을 로그에 쓰지 않는다.
         raise RuntimeError(
