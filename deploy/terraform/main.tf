@@ -157,7 +157,6 @@ resource "aws_iam_role_policy" "apprunner_runtime" {
         aws_secretsmanager_secret.google_client_secret.arn,
         aws_secretsmanager_secret.slack_client_secret.arn,
         aws_secretsmanager_secret.integration_token_key.arn,
-        aws_secretsmanager_secret.github_token.arn,
       ]
       }, {
       Effect   = "Allow"
@@ -212,7 +211,6 @@ resource "aws_apprunner_service" "api" {
           GOOGLE_CLIENT_SECRET  = aws_secretsmanager_secret.google_client_secret.arn
           SLACK_CLIENT_SECRET   = aws_secretsmanager_secret.slack_client_secret.arn
           INTEGRATION_TOKEN_KEY = aws_secretsmanager_secret.integration_token_key.arn
-          GITHUB_TOKEN          = aws_secretsmanager_secret.github_token.arn
         }
       }
     }

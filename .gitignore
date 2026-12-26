@@ -7,7 +7,12 @@ venv/
 
 # 환경변수 (API 키가 들어간다. 절대 커밋하지 않는다)
 .env
-.env.local
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Terraform 상태·개인 변수
 *.tfvars

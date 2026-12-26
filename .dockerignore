@@ -11,3 +11,8 @@ __pycache__
 .terraform.lock.hcl
 .DS_Store
 *.log
+
+*.pem
+*.key
+*.p12
+*.pfx

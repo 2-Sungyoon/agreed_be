@@ -35,8 +35,24 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check tracked configuration filenames
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from subprocess import check_output
+
+          for raw in check_output(["git", "ls-files", "-z"]).split(b"\0"):
+              name = Path(raw.decode(errors="replace")).name.lower()
+              if name == ".env.example":
+                  continue
+              if name == ".env" or name.startswith(".env.") or name.endswith((".pem", ".key", ".p12", ".pfx")):
+                  raise SystemExit("Private configuration or key filename in tracked files")
+          PY
+
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
 
       - name: Compile
         run: python -m compileall -q app core infra models scripts
