@@ -150,69 +150,75 @@ async def get_owned_project(project_id: PydanticObjectId, user: User | None) -> 
     return await Project.find_one(Project.id == project_id, Project.ownerId == user.id)
 
 
-async def _active_ticket_count(project_id: PydanticObjectId, owner_id: PydanticObjectId) -> int:
-    return await ClientRequest.find(
-        ClientRequest.ownerId == owner_id,
-        ClientRequest.projectId == project_id,
-        ClientRequest.ticketStatus == "active",
-    ).count()
+async def _project_cards(projects: list[Project], owner_id: PydanticObjectId) -> list[dict]:
+    """프로젝트 수와 무관하게 세 컬렉션만 집계하고 입력 순서대로 카드를 만든다."""
+    if not projects:
+        return []
+    scope = {"ownerId": owner_id, "projectId": {"$in": [p.id for p in projects]}}
+    tickets = await ClientRequest.aggregate([
+        {"$match": {**scope, "ticketStatus": "active"}},
+        {"$group": {"_id": "$projectId", "active": {"$sum": 1}}},
+    ]).to_list()
+    links = await ProjectSourceLink.aggregate([
+        {"$match": {**scope, "sourceChannel": "GITHUB"}},
+        {"$group": {"_id": "$projectId", "repo": {"$first": "$repoFullName"}}},
+    ]).to_list()
+    # 한 원문에 여러 요청이 붙을 수 있다. 발송 완료한 결정이 하나라도 있으면
+    # 해당 원문은 답변 완료로 본다. 메시지 원문은 프로젝트별 최신 한 건만 반환한다.
+    messages = await SourceMessage.aggregate([
+        {"$match": {**scope, "direction": "RECEIVED"}},
+        {"$sort": {"projectId": 1, "occurredAt": -1}},
+        {"$lookup": {
+            "from": TicketDecision.Settings.name,
+            "localField": "_id",
+            "foreignField": "sourceMessageId",
+            "let": {"project": "$projectId"},
+            "pipeline": [
+                {"$match": {
+                    "ownerId": owner_id,
+                    "sentAt": {"$ne": None},
+                    "$expr": {"$eq": ["$projectId", "$$project"]},
+                }},
+                {"$limit": 1},
+                {"$project": {"_id": 1}},
+            ],
+            "as": "answered",
+        }},
+        {"$group": {
+            "_id": "$projectId",
+            "unanswered": {"$sum": {"$cond": [{"$eq": [{"$size": "$answered"}, 0]}, 1, 0]}},
+            "last": {"$first": "$rawText"},
+            "occurred": {"$first": "$occurredAt"},
+        }},
+    ]).to_list()
 
-
-def _count_unanswered_messages(messages: list[SourceMessage], decisions: list[TicketDecision]) -> int:
-    """발송 완료 표시가 없는 고객 인바운드 원문 수를 센다."""
-
-    answered_message_ids = {
-        decision.sourceMessageId for decision in decisions if decision.sentAt is not None
-    }
-    return sum(message.id not in answered_message_ids for message in messages)
-
-
-async def _unanswered_message_count(
-    project_id: PydanticObjectId, owner_id: PydanticObjectId
-) -> int:
-    messages = await SourceMessage.find(
-        SourceMessage.ownerId == owner_id,
-        SourceMessage.projectId == project_id,
-        SourceMessage.direction == "RECEIVED",
-    ).to_list()
-    decisions = await TicketDecision.find(
-        TicketDecision.ownerId == owner_id,
-        TicketDecision.projectId == project_id,
-    ).to_list()
-    return _count_unanswered_messages(messages, decisions)
+    active = {row["_id"]: row["active"] for row in tickets}
+    github = {row["_id"]: row["repo"] for row in links}
+    inbound = {row["_id"]: row for row in messages}
+    cards = []
+    for project in projects:
+        ticket_count = active.get(project.id, 0)
+        # 기존 unansweredRequestCount는 활성 티켓 수를 뜻하므로 호환성을 유지한다.
+        data = public_project(project, ticket_count)
+        summary = inbound.get(project.id, {})
+        occurred = summary.get("occurred")
+        data.update({
+            "clientEmail": project.clientEmail or "",
+            "githubRepo": github.get(project.id),
+            "lastMessage": (summary.get("last") or "").strip(),
+            "lastMessageAt": (
+                occurred.isoformat() + ("Z" if occurred.tzinfo is None else "")
+                if occurred else data["updatedAt"]
+            ),
+            "activeTicketCount": ticket_count,
+            "unansweredMessageCount": summary.get("unanswered", 0),
+        })
+        cards.append(data)
+    return cards
 
 
 async def _project_card(project: Project, owner_id: PydanticObjectId) -> dict:
-    """프로토타입 목록이 요구하는 마지막 메시지와 GitHub 연결을 함께 준다."""
-
-    active_ticket_count = await _active_ticket_count(project.id, owner_id)
-    unanswered_message_count = await _unanswered_message_count(project.id, owner_id)
-    # 기존 unansweredRequestCount는 활성 티켓 수를 뜻하므로 호환성을 유지한다.
-    data = public_project(project, active_ticket_count)
-    github = await ProjectSourceLink.find_one(
-        ProjectSourceLink.ownerId == owner_id,
-        ProjectSourceLink.projectId == project.id,
-        ProjectSourceLink.sourceChannel == "GITHUB",
-    )
-    last_message = await SourceMessage.find_one(
-        SourceMessage.ownerId == owner_id,
-        SourceMessage.projectId == project.id,
-        SourceMessage.direction == "RECEIVED",
-        sort=[("occurredAt", -1)],
-    )
-    data.update({
-        "clientEmail": project.clientEmail or "",
-        "githubRepo": github.repoFullName if github else None,
-        "lastMessage": last_message.rawText.strip() if last_message else "",
-        "lastMessageAt": (
-            last_message.occurredAt.isoformat()
-            + ("Z" if last_message.occurredAt.tzinfo is None else "")
-            if last_message else data["updatedAt"]
-        ),
-        "activeTicketCount": active_ticket_count,
-        "unansweredMessageCount": unanswered_message_count,
-    })
-    return data
+    return (await _project_cards([project], owner_id))[0]
 
 
 async def _project_or_404(project_id: PydanticObjectId, user: User | None):
@@ -256,7 +262,7 @@ async def list_projects(
         projects.sort(key=lambda p: p.updatedAt, reverse=True)
     else:
         projects.sort(key=lambda p: p.createdAt, reverse=True)
-    return ok([await _project_card(project, current_user.id) for project in projects])
+    return ok(await _project_cards(projects, current_user.id))
 
 
 @router.get("/projects/{project_id}", tags=["project"])

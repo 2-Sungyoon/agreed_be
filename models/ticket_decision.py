@@ -35,6 +35,10 @@ class TicketDecision(Document):
                 [("ownerId", ASCENDING), ("requestId", ASCENDING), ("sourceMessageId", ASCENDING)],
                 unique=True,
             ),
+            IndexModel([
+                ("sourceMessageId", ASCENDING), ("ownerId", ASCENDING),
+                ("projectId", ASCENDING), ("sentAt", ASCENDING),
+            ]),
             IndexModel([("ownerId", ASCENDING), ("targetTicketId", ASCENDING)]),
             IndexModel([("ownerId", ASCENDING), ("sentAt", ASCENDING)]),
         ]

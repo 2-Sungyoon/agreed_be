@@ -188,6 +188,37 @@ class ContractReviewTest(unittest.TestCase):
         self.assertEqual(404, self.apply(body).status_code)
         self.assertEqual(404, self.client.post(self.path + "/preview", json={"requirementId": rid}).status_code)
 
+    def test_project_list_counts_only_unanswered_inbound_messages_in_scope(self):
+        second = ObjectId(self.project())
+        first = ObjectId(self.project_id)
+        common = {"ownerId": self.owner, "projectId": first}
+        for number, direction in ((1, "RECEIVED"), (2, "RECEIVED"), (3, "SENT")):
+            message = self.db.source_messages.insert_one({
+                **common, "sourceKey": str(number), "direction": direction,
+                "occurredAt": datetime(2026, 8, number), "rawText": f"메시지 {number}",
+            }).inserted_id
+            # 첫 원문에만 발송 완료가 있다. 두 번째의 발송 표시는 다른 사용자나 프로젝트다.
+            for owner, project, sent in (
+                (self.owner, first, None),
+                (self.owner, first, datetime.now(timezone.utc) if number == 1 else None),
+                (ObjectId(), first, datetime.now(timezone.utc)),
+                (self.owner, second, datetime.now(timezone.utc)),
+            ):
+                self.db.ticket_decisions.insert_one({
+                    "ownerId": owner, "projectId": project, "sentAt": sent,
+                    "sourceMessageId": message, "requestId": ObjectId(),
+                })
+        for status in ("active", "active", "closed"):
+            self.db.client_requests.insert_one({
+                **common, "sourceMessageId": ObjectId(), "ticketStatus": status,
+            })
+        cards = {c["projectId"]: c for c in self.client.get("/api/projects").json()["data"]}
+        self.assertEqual(1, cards[str(first)]["unansweredMessageCount"])
+        self.assertEqual(2, cards[str(first)]["activeTicketCount"])
+        self.assertEqual("메시지 2", cards[str(first)]["lastMessage"])
+        self.assertEqual(0, cards[str(second)]["unansweredMessageCount"])
+        self.assertEqual("", cards[str(second)]["lastMessage"])
+
     def test_material_search_limits_ticket_visibility_and_centers_literal_keyword(self):
         ticket = ObjectId()
         project = ObjectId(self.project_id)
