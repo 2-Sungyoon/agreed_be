@@ -12,6 +12,13 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
 모든 JSON API 호출은 `credentials: 'include'`로 Agreed 세션 쿠키를 보냅니다.
 Google access/refresh token과 Slack bot token은 프론트가 받거나 저장하지 않습니다.
 
+## 계약 승인 화면
+
+`POST .../contract/preview`에 `requirementId`를 보내고, 근거와 변경 전후를 먼저 표시합니다.
+사용자가 승인했을 때만 `POST .../contract/apply`에 같은 ID, `expectedVersion`, `approvalToken`을 보냅니다.
+기존 ID 단독 요청은 422입니다. 409이면 최신 계약을 확인한 뒤 필요할 때 다시 미리보기를 받습니다.
+[요청 및 응답 예시와 검증 순서](./README.md#미리보기부터-승인까지)를 참고하세요.
+
 ## 로그인
 
 ```text
