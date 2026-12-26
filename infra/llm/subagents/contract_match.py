@@ -10,6 +10,7 @@
 자료를 지정할 방법이 없다.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -38,7 +39,8 @@ _CONTRACT_LOOKUP_REASONS = {
 
 @dataclass
 class ContractEvidence:
-    shown: dict[str, str] = field(default_factory=dict)
+    # 떨어진 발췌 두 개를 이어 붙이면 원문에 없는 가짜 인용이 생길 수 있다.
+    shown: dict[str, list[str]] = field(default_factory=dict)
     contract_state: Literal['not_read', 'missing', 'failed', 'partial', 'read'] = 'not_read'
     contract_id: str | None = None
 
@@ -59,8 +61,19 @@ def _contract_text(contract: Contract) -> str:
     return "\n".join(lines)
 
 
+def _excerpt(body: str, keyword: str, limit: int) -> str:
+    """문서 중간에 있는 검색어도 앞뒤 맥락과 함께 보여준다."""
+    offset = body.find(keyword) if keyword else -1
+    if offset < 0:
+        return body[:limit]
+    start = min(max(0, offset - (limit - len(keyword)) // 2), max(0, len(body) - limit))
+    return body[start:start + limit]
+
+
 def _build_tools(
-    owner_id: PydanticObjectId, project_id: PydanticObjectId
+    owner_id: PydanticObjectId,
+    project_id: PydanticObjectId,
+    ticket_id: PydanticObjectId | None = None,
 ) -> tuple[list[AgentTool], ContractEvidence]:
     """도구와, 도구가 내보인 문서 원문 모음을 함께 만든다.
 
@@ -84,7 +97,7 @@ def _build_tools(
         document_id = str(contract.id)
         header = f"documentId={document_id}\n"
         excerpt = text[:max(0, result_limit - len(header))]
-        evidence.shown[document_id] = excerpt
+        evidence.shown[document_id] = [excerpt]
         evidence.contract_id = document_id
         evidence.contract_state = (
             'read' if excerpt == text and any(s.strip() for s in contract.scope) else 'partial'
@@ -93,26 +106,23 @@ def _build_tools(
 
     async def search_materials(arguments: dict) -> str:
         keyword = str(arguments.get("keyword", "")).strip()
-        materials = (
-            await ProjectMaterial.find(
-                ProjectMaterial.ownerId == owner_id,
-                ProjectMaterial.projectId == project_id,
-            )
+        # 새 요청은 공용 자료만 본다. 기존 티켓은 해당 티켓 전용 자료도 볼 수 있다.
+        query = {
+            "ownerId": owner_id,
+            "projectId": project_id,
+            "ticketId": {"$in": [None, ticket_id]} if ticket_id is not None else None,
+        }
+        if keyword:
+            literal = {"$regex": re.escape(keyword)}
+            query["$or"] = [{"fileName": literal}, {"extractedText": literal}]
+        matched = await (
+            ProjectMaterial.find(query)
             .sort(-ProjectMaterial.communicatedAt)
+            .limit(_MAX_MATERIALS)
             .to_list()
         )
-        if not materials:
-            return "이 프로젝트에 등록된 자료가 없습니다."
-
-        matched = [
-            material
-            for material in materials
-            if not keyword
-            or keyword in material.fileName
-            or (material.extractedText and keyword in material.extractedText)
-        ][:_MAX_MATERIALS]
         if not matched:
-            return f"'{keyword}'와 관련된 자료를 찾지 못했습니다."
+            return "현재 요청에서 확인할 수 있는 자료를 찾지 못했습니다."
 
         blocks: list[str] = []
         remaining = result_limit
@@ -129,9 +139,9 @@ def _build_tools(
             room = remaining - len(separator) - len(header)
             if room <= 0:
                 break
-            excerpt = body[:min(_SNIPPET_CHARS, room)]
-            if len(excerpt) > len(evidence.shown.get(document_id, '')):
-                evidence.shown[document_id] = excerpt
+            excerpt = _excerpt(body, keyword, min(_SNIPPET_CHARS, room))
+            if excerpt:
+                evidence.shown.setdefault(document_id, []).append(excerpt)
             display = excerpt if body else '(추출된 텍스트 없음)'[:room]
             block = separator + header + display
             blocks.append(block)
@@ -142,7 +152,7 @@ def _build_tools(
         AgentTool(
             name="read_contract",
             description="이 프로젝트의 현재 계약(최신 버전)의 범위·납기·금액을 읽는다. 인자는 없다.",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
             run=read_contract,
         ),
         AgentTool(
@@ -156,10 +166,12 @@ def _build_tools(
                 "properties": {
                     "keyword": {
                         "type": "string",
+                        "maxLength": 100,
                         "description": "찾을 키워드. 요청에서 핵심이 되는 단어 하나를 쓴다.",
                     }
                 },
                 "required": ["keyword"],
+                "additionalProperties": False,
             },
             run=search_materials,
         ),
@@ -181,9 +193,10 @@ def _verify(result: ContractMatchResult, evidence: ContractEvidence) -> Contract
     ):
         return _review_needed('현재 계약의 전체 범위와 근거 조항을 확인한 뒤 범위 밖 여부를 판단해 주세요.')
 
-    source = evidence.shown.get(result.documentId, '')
-    if (len(normalize(result.documentQuote)) >= _MIN_QUOTE_CHARS
-            and is_quote_in(source, result.documentQuote)):
+    excerpts = evidence.shown.get(result.documentId, [])
+    if len(normalize(result.documentQuote)) >= _MIN_QUOTE_CHARS and any(
+        is_quote_in(excerpt, result.documentQuote) for excerpt in excerpts
+    ):
         return result
     return _review_needed('조회한 구간에서 판정을 뒷받침할 인용을 확인하지 못했습니다. 근거를 다시 확인해 주세요.')
 
@@ -195,6 +208,7 @@ async def match_against_contract(
     summary_title: str,
     request_quote: str,
     raw_text: str,
+    ticket_id: PydanticObjectId | None = None,
 ) -> ContractMatchResult:
     """요청 한 건을 계약·자료와 대조해 3색 판정을 돌려준다.
 
@@ -202,7 +216,7 @@ async def match_against_contract(
     예외를 위로 던지지 않는다. 판정 하나가 실패해도 나머지 요청은 살아야 한다.
     """
 
-    tools, evidence = _build_tools(owner_id, project_id)
+    tools, evidence = _build_tools(owner_id, project_id, ticket_id)
     task = (
         f"요청 요약: {summary_title}\n"
         f"요청 근거 문장: {request_quote or '(없음)'}\n\n"

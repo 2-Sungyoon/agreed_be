@@ -485,11 +485,13 @@ async def ticket_solution(
     source_ids = list(dict.fromkeys([item.sourceMessageId, *item.sourceMessageIds]))
     messages = await SourceMessage.find(
         SourceMessage.ownerId == item.ownerId,
+        SourceMessage.projectId == item.projectId,
         {"_id": {"$in": source_ids}},
     ).sort(SourceMessage.occurredAt).to_list()
     request_quotes = [e.quote for e in item.requestEvidence if e.quote.strip()]
     draft = await build_solution(
         owner_id=item.ownerId,
+        ticket_id=item.id,
         project_id=item.projectId,
         summary_title=item.summaryTitle or "제목 없는 요청",
         requirement="\n".join([item.requirement, *request_quotes]).strip(),

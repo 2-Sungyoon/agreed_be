@@ -109,11 +109,13 @@ async def build_solution(
     requirement: str = "",
     request_quote: str = "",
     raw_text: str = "",
+    ticket_id: PydanticObjectId | None = None,
 ) -> SolutionDraft:
     """티켓 하나의 솔루션을 만든다. 어느 단계가 실패해도 나머지는 살린다."""
 
     # 1차: 서로를 기다릴 이유가 없는 둘을 함께 돌린다.
     contract_task = match_against_contract(
+        ticket_id=ticket_id,
         owner_id=owner_id,
         project_id=project_id,
         summary_title=summary_title,

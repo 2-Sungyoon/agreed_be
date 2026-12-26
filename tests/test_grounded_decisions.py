@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from core.domain import Evidence, Utterance
+from core.grounding import is_grounded
 from core.project_data import DevelopmentStatus
 from infra.llm import solution
 from infra.llm.schemas import ContractMatchResult, DevelopmentStatusResult
@@ -20,7 +22,7 @@ REVIEW = contract_match.FALLBACK_DECISION
 class ContractEvidenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_outside_scope_requires_full_current_contract_and_its_quote(self):
         result = ContractMatchResult(decision=EXTRA, documentId='contract', documentQuote=QUOTE)
-        evidence = contract_match.ContractEvidence(shown={'contract': QUOTE}, contract_id='contract')
+        evidence = contract_match.ContractEvidence(shown={'contract': [QUOTE]}, contract_id='contract')
         for state in ('not_read', 'missing', 'failed', 'partial'):
             with self.subTest(state=state):
                 evidence.contract_state = state
@@ -34,7 +36,7 @@ class ContractEvidenceTest(unittest.IsolatedAsyncioTestCase):
         material = SimpleNamespace(id='material', fileName='자료', documentType=None,
                                    extractedText=QUOTE + '가' * 650 + hidden)
         with patch.object(contract_match, 'ProjectMaterial') as store:
-            store.find.return_value.sort.return_value.to_list = AsyncMock(return_value=[material])
+            store.find.return_value.sort.return_value.limit.return_value.to_list = AsyncMock(return_value=[material])
             tools, evidence = contract_match._build_tools(None, None)
             output = await tools[1].run({'keyword': ''})
         self.assertNotIn(hidden, output)
@@ -44,6 +46,17 @@ class ContractEvidenceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verdict(QUOTE), IN_SCOPE)
         self.assertEqual(verdict(hidden), REVIEW)
         self.assertEqual(verdict('계약'), REVIEW)
+
+    def test_evidence_cannot_cross_separate_excerpts(self):
+        evidence = contract_match.ContractEvidence(shown={"doc": ["첫 번째 조항", "두 번째 조항"]})
+        result = ContractMatchResult(
+            decision=IN_SCOPE, documentId="doc", documentQuote="첫 번째 조항 두 번째 조항"
+        )
+        self.assertEqual(REVIEW, contract_match._verify(result, evidence).decision)
+
+    def test_empty_normalized_utterance_quote_is_rejected(self):
+        source = Utterance(index=0, channel="이메일", speaker="고객", text="신규 요청입니다.")
+        self.assertFalse(is_grounded([source], Evidence(utteranceIndex=0, quote="  ' ' ")))
 
     async def test_long_contract_read_remains_partial(self):
         with patch.object(contract_match, '_current_contract', AsyncMock(return_value=SimpleNamespace(

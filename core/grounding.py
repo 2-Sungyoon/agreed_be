@@ -22,7 +22,7 @@ def is_grounded(utterances: Sequence[Utterance], evidence: Evidence) -> bool:
     """인용문이 해당 발화 원문에 실제로 존재하는지 확인한다."""
     for utterance in utterances:
         if utterance.index == evidence.utteranceIndex:
-            return normalize(evidence.quote) in normalize(utterance.text)
+            return is_quote_in(utterance.text, evidence.quote)
     return False
 
 

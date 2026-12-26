@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from pymongo import MongoClient
 
 from app import main
+from infra.llm.subagents import contract_match
 
 TEST_PORT = os.environ.get("AGREED_TEST_MONGO_PORT")
 INITIAL = {"version": 1, "scope": ["주문"], "dueDate": "2026-10-01", "amount": 1000000}
@@ -186,6 +187,35 @@ class ContractReviewTest(unittest.TestCase):
         self.signup()
         self.assertEqual(404, self.apply(body).status_code)
         self.assertEqual(404, self.client.post(self.path + "/preview", json={"requirementId": rid}).status_code)
+
+    def test_material_search_limits_ticket_visibility_and_centers_literal_keyword(self):
+        ticket = ObjectId()
+        project = ObjectId(self.project_id)
+        keyword = "요청[금액]"
+        for label, ticket_id, content in (
+            ("공용", None, keyword),
+            ("현재 티켓", ticket, "가" * 1000 + keyword),
+            ("다른 티켓", ObjectId(), keyword),
+            ("유사 단어", None, "요청금"),
+        ):
+            self.db.project_materials.insert_one({
+                "ownerId": self.owner, "projectId": project, "ticketId": ticket_id,
+                "fileName": label, "extractedText": content, "communicatedAt": datetime.now(timezone.utc),
+            })
+
+        async def search(ticket_id):
+            tools, _ = contract_match._build_tools(self.owner, project, ticket_id)
+            return await tools[1].run({"keyword": keyword})
+
+        shared = self.client.portal.call(search, None)
+        self.assertIn("공용", shared)
+        self.assertNotIn("현재 티켓", shared)
+        self.assertNotIn("다른 티켓", shared)
+        self.assertNotIn("유사 단어", shared)
+        result = self.client.portal.call(search, ticket)
+        self.assertIn("현재 티켓", result)
+        self.assertNotIn("다른 티켓", result)
+        self.assertEqual(2, result.count(keyword))
 
     def test_concurrent_retries_return_one_version(self):
         body, _ = self.preview(self.requirement())
