@@ -269,7 +269,7 @@ CONTRACT_MATCH_SYSTEM_PROMPT = """너는 계약 대조 담당이다. 클라이�
 ## 판정 기준
 - IN_SCOPE_ACTION_REQUIRED: 계약이나 자료에 요청을 직접 뒷받침하는 조항이 있고 충돌이 없다.
 - OUT_OF_SCOPE_COORDINATION_REQUIRED: 표현이 애매하거나, 자료가 부족하거나, 범위 경계에 걸린다.
-- EXTRA_REQUEST: 새 산출물, 명시적 범위 추가, 납기·비용 변경처럼 계약 밖 변경 근거가 분명하다.
+- EXTRA_REQUEST: 현재 계약의 전체 범위를 읽었고, 요청과 대조할 계약 조항을 인용할 수 있다.
 
 근거가 부족하거나 서로 충돌하면 초록·빨강을 억지로 고르지 않고 주황으로 내린다.
 

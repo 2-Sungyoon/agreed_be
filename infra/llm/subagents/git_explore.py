@@ -55,7 +55,7 @@ def _list_files(root: str, sub_path: str) -> str:
     return "\n".join(entries) if entries else "파일이 없습니다."
 
 
-def _read_file(root: str, path: str) -> str:
+def _read_file(root: str, path: str, *, read_paths: set[str] | None = None) -> str:
     target = _safe_path(root, path)
     if target is None or not target.is_file():
         return "파일을 찾을 수 없습니다."
@@ -63,6 +63,8 @@ def _read_file(root: str, path: str) -> str:
         text = target.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "파일을 읽지 못했습니다."
+    if text.strip() and read_paths is not None:
+        read_paths.add(target.relative_to(Path(root).resolve()).as_posix())
     return text[:MAX_READ_CHARS]
 
 
@@ -87,12 +89,12 @@ def _grep(root: str, pattern: str) -> str:
     return "\n".join(matches) if matches else "일치하는 결과가 없습니다."
 
 
-def _build_tools(workspace: str) -> list[AgentTool]:
+def _build_tools(workspace: str, *, read_paths: set[str] | None = None) -> list[AgentTool]:
     async def list_files_tool(arguments: dict) -> str:
         return _list_files(workspace, str(arguments.get("path", ".")))
 
     async def read_file_tool(arguments: dict) -> str:
-        return _read_file(workspace, str(arguments.get("path", "")))
+        return _read_file(workspace, str(arguments.get("path", "")), read_paths=read_paths)
 
     async def grep_tool(arguments: dict) -> str:
         return _grep(workspace, str(arguments.get("pattern", "")))

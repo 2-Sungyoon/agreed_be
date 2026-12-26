@@ -8,10 +8,12 @@
 출력 스키마만 다르다. 도구를 두 벌 만들면 경로 escape 방어도 두 벌이 된다.
 """
 
+from pathlib import PurePosixPath
+
 from beanie import PydanticObjectId
 
 from core.project_data import DevelopmentStatus
-from infra.integrations.git_workspace import GitWorkspaceError, cloned_repo
+from infra.integrations.git_workspace import cloned_repo
 from infra.llm.client import has_api_key
 from infra.llm.harness import run_agent
 from infra.llm.prompts import DEVELOPMENT_STATUS_SYSTEM_PROMPT
@@ -60,46 +62,50 @@ async def build_development_status(
     project_id: PydanticObjectId,
     summary_title: str,
     requirement: str = "",
-) -> DevelopmentStatus | None:
-    """저장소가 연결되어 있으면 현재 구현 상태를, 아니면 None을 돌려준다.
+) -> DevelopmentStatus:
+    """저장소 미연결, 조회 실패, 근거 부족을 구분해 후속 단계에 전달한다."""
 
-    None은 "저장소가 없다"는 뜻이고, 뒤따르는 영향 분석·작업 가능 여부는 그
-    사실을 알고 근거 없이 단정하지 않는다.
-    """
-
-    if not has_api_key():
-        return None
-
-    repo, token = await _repo_for_project(owner_id, project_id)
+    try:
+        repo, token = await _repo_for_project(owner_id, project_id)
+    except Exception:
+        return DevelopmentStatus.unavailable('lookup_failed', '저장소 연결 정보를 조회하지 못했습니다.')
     if repo is None:
-        return None
+        return DevelopmentStatus.unavailable('not_linked', '연결된 저장소가 없습니다.')
+    if not has_api_key():
+        return DevelopmentStatus.unavailable('lookup_failed', '개발 현황 분석을 실행할 수 없습니다.')
 
     task = (
         f"## 클라이언트 요청\n{summary_title}\n"
         f"{requirement}\n\n"
         f"저장소: {repo}\n"
-        "이 요청이 건드릴 기능이 지금 어디까지 구현되어 있는지 확인해라."
+        "이 요청이 건드릴 기능이 지금 어디까지 구현되어 있는지 확인해라. "
+        "근거 파일은 read_file로 직접 읽은 뒤 relatedPaths에 넣어라."
     )
 
+    read_paths: set[str] = set()
     try:
         async with cloned_repo(repo, token) as workspace:
             result = await run_agent(
                 system_prompt=DEVELOPMENT_STATUS_SYSTEM_PROMPT,
                 task=task,
-                tools=_build_tools(workspace),
+                tools=_build_tools(workspace, read_paths=read_paths),
                 schema=DevelopmentStatusResult,
             )
-    except GitWorkspaceError:
-        return None
     except Exception:
-        # 저장소를 못 읽어도 나머지 분석은 계속되어야 한다.
-        return None
+        return DevelopmentStatus.unavailable('lookup_failed', '연결된 저장소의 개발 현황을 조회하지 못했습니다.')
 
     if result is None:
-        return None
+        return DevelopmentStatus.unavailable('lookup_failed', '개발 현황 분석을 완료하지 못했습니다.')
+    related_paths = list(dict.fromkeys(
+        str(PurePosixPath(path.strip())) for path in result.relatedPaths
+        if str(PurePosixPath(path.strip())) in read_paths
+    ))
+    if not result.currentState.strip() or not related_paths:
+        return DevelopmentStatus.unavailable('insufficient', '저장소를 조회했지만 구현 상태를 확인할 파일 근거가 부족합니다.')
     return DevelopmentStatus(
+        lookupStatus='confirmed',
         targetFeature=result.targetFeature,
         currentState=result.currentState,
-        relatedPaths=result.relatedPaths,
+        relatedPaths=related_paths,
         relatedRefs=result.relatedRefs,
     )

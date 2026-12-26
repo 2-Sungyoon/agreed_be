@@ -16,7 +16,7 @@ env:
 
 jobs:
   test:
-    name: Python compile and OpenAPI check
+    name: Python tests and OpenAPI check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +30,9 @@ jobs:
 
       - name: Compile
         run: python -m compileall -q app core infra models scripts
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
 
       - name: OpenAPI smoke test
         run: |

@@ -28,7 +28,9 @@ from infra.llm.prompts import SOLUTION_SYNTHESIS_SYSTEM_PROMPT
 from infra.llm.schemas import SolutionSynthesisResult
 from infra.llm.subagents.contract_match import FALLBACK_DECISION, match_against_contract
 from infra.llm.subagents.dev_status import build_development_status
-from infra.llm.subagents.impact import build_feasibility, build_impact_analysis
+from infra.llm.subagents.impact import (
+    build_feasibility, build_impact_analysis, format_development_status,
+)
 
 
 class SolutionDraft:
@@ -82,14 +84,7 @@ def _synthesis_task(
         f"## 계약 범위 판정\n{_DECISION_LABEL.get(decision, decision)}",
         f"## 계약·자료 근거\n{basis_quote or '확인된 근거 없음'}",
     ]
-    if development_status is not None:
-        parts.append(
-            "## 현재 구현 상태\n"
-            f"- 대상 기능: {development_status.targetFeature or '확인 못 함'}\n"
-            f"- 상태: {development_status.currentState or '확인 못 함'}"
-        )
-    else:
-        parts.append("## 현재 구현 상태\n연결된 저장소가 없어 확인하지 못했다")
+    parts.append(f"## 현재 구현 상태\n{format_development_status(development_status)}")
 
     if impact is not None:
         parts.append(
@@ -144,7 +139,7 @@ async def build_solution(
         basis_document_id = contract.documentId
         reason = contract.reason
     if isinstance(status, BaseException):
-        status = None
+        status = DevelopmentStatus.unavailable('lookup_failed', '개발 현황 조회 중 오류가 발생했습니다.')
 
     # 2차: 개발 현황을 읽기 전용 컨텍스트로 받아 함께 돌린다.
     impact, feasibility = await asyncio.gather(
@@ -165,7 +160,7 @@ async def build_solution(
         )
 
     # 종합. 앞선 결과만 재료로 쓴다.
-    synthesis = await run_json(
+    synthesis = None if decision == FALLBACK_DECISION else await run_json(
         system_prompt=SOLUTION_SYNTHESIS_SYSTEM_PROMPT,
         user_content=_synthesis_task(
             summary_title=summary_title,

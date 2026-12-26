@@ -108,6 +108,13 @@ class DevelopmentStatus(BaseModel):
     currentState: str = ""
     relatedPaths: list[str] = Field(default_factory=list)
     relatedRefs: list[str] = Field(default_factory=list)
+    lookupStatus: Literal['confirmed', 'not_linked', 'lookup_failed', 'insufficient'] | None = None
+
+    @classmethod
+    def unavailable(
+        cls, status: Literal['not_linked', 'lookup_failed', 'insufficient'], reason: str
+    ) -> 'DevelopmentStatus':
+        return cls(lookupStatus=status, currentState=reason)
 
 
 class ImpactAnalysis(BaseModel):
