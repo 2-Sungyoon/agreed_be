@@ -35,8 +35,9 @@ from core.project_data import (
 )
 from infra.document_text import extract_document_text
 from infra.integrations import IntegrationError
+from infra.integrations.git_workspace import valid_repository_name
 from infra.integrations.gmail import (
-    GMAIL_SCOPES, fetch_attachment, fetch_message_attachment, fetch_recent, refresh_access_token,
+    GMAIL_SCOPES, MAX_GMAIL_ATTACHMENT_BYTES, fetch_attachment, fetch_message_attachment, fetch_recent, refresh_access_token,
 )
 from infra.integrations.slack import fetch_file, fetch_history
 from infra.llm.client import EXTRACT_MODEL
@@ -326,7 +327,10 @@ async def request_detail(request_id: PydanticObjectId, current_user: User | None
     item = await ClientRequest.find_one(ClientRequest.id == request_id, ClientRequest.ownerId == current_user.id)
     if item is None:
         return fail("요청을 찾을 수 없습니다.", 404)
-    message = await SourceMessage.find_one(SourceMessage.id == item.sourceMessageId, SourceMessage.ownerId == current_user.id)
+    message = await SourceMessage.find_one(
+        SourceMessage.id == item.sourceMessageId, SourceMessage.ownerId == current_user.id,
+        SourceMessage.projectId == item.projectId,
+    )
     data = public_client_request(item)
     data.update({
         "requestEvidence": [e.model_dump(mode="json") for e in item.requestEvidence],
@@ -851,9 +855,7 @@ async def create_source_link(
             return fail("연결된 Slack 워크스페이스를 찾을 수 없습니다.", 404)
         body.connectionId = body.connectionId or connection.externalId
     else:
-        # GITHUB. OAuth 연동이 아니라 서버 GITHUB_TOKEN으로 clone하므로
-        # provider 연결 확인이 필요 없다. 형식만 검증한다.
-        if not body.repoFullName or body.repoFullName.count("/") != 1:
+        if not body.repoFullName or not valid_repository_name(body.repoFullName):
             return fail("레포 이름은 owner/repo 형식이어야 합니다.")
         body.locatorKey = body.repoFullName
     link = ProjectSourceLink(ownerId=current_user.id, projectId=project.id, **body.model_dump())
@@ -1258,7 +1260,6 @@ async def _store_material_original(material: ProjectMaterial, connection_id: str
 # Gmail API가 첨부 하나에 매기는 상한(25MB)보다 여유 있게 낮춰 둔다. 서버가
 # 큰 파일을 통째로 메모리에 올렸다가 S3에 넣는 비용을 줄이기 위해서다.
 # 이 크기를 넘는 첨부도 목록에는 남는다 — 원본만 못 받아올 뿐이다.
-MAX_GMAIL_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
 
 async def _store_gmail_attachment_original(
@@ -1308,7 +1309,7 @@ async def _fetch_gmail_material_live(material: ProjectMaterial, owner: User):
     if material.sizeBytes is not None and material.sizeBytes > MAX_GMAIL_ATTACHMENT_BYTES:
         return None
     connection = await latest_gmail_connection(str(owner.id))
-    if connection is None:
+    if connection is None or connection.externalId != material.connectionId:
         return None
     try:
         connection, token = await _gmail_connection_token(connection)
@@ -1398,7 +1399,7 @@ async def ask_git_repository(
     )
     if link is None or not link.repoFullName:
         return fail("먼저 이 프로젝트에 GitHub 저장소를 연결해 주세요.", 404)
-    # 사용자가 등록한 PAT를 먼저 쓰고, 없으면 서버 기본 토큰(공개 저장소)으로 떨어진다.
+    # 사용자 본인의 토큰이 없으면 공개 저장소만 조회한다.
     connection = await github_connection(str(current_user.id))
     token = access_token(connection) if connection else None
     answer = await ask_repository(

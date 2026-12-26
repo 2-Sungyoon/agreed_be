@@ -151,8 +151,9 @@ AgentTool(name, description, parameters, run)  # run은 async 함수
 
 **접근 토큰은 사용자별이다.** 사람마다 볼 수 있는 저장소가 다르므로 서버 공용
 토큰 하나로는 안 된다. `POST /api/github/connect`로 PAT를 등록하면 Gmail·Slack
-토큰과 같은 방식(Fernet 암호화 후 MongoDB)으로 저장된다. 등록하지 않으면 서버
-기본 `GITHUB_TOKEN`으로 떨어지고, 그마저 없으면 공개 저장소만 볼 수 있다.
+토큰과 같은 방식(Fernet 암호화 후 MongoDB)으로 저장된다. 미등록 시 공개 저장소만 조회한다.
+파일 목록, 읽기, 검색 모두 비밀 설정과 키 파일, 심볼릭 링크를 제외한다.
+`grep`은 문자열을 그대로 찾는다. 파일당 앞 256 KiB, 최대 1,000개 파일과 8 MiB까지 읽는다.
 
 OAuth App을 쓰지 않은 이유는 시연 범위에서 등록·심사 비용이 크고, 저장·사용
 방식은 어차피 같기 때문이다.

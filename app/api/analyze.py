@@ -73,7 +73,7 @@ async def analyze(
         )
         extracted = await extract_requirements(utterances, existing, context)
     except Exception:
-        logger.exception("대화 분석 실패 (project=%s)", body.projectId)
+        logger.error("대화 분석 실패 (project=%s)", body.projectId)
         return fail("대화 내용을 분석하지 못했습니다. 다시 시도해 주세요.", 500)
 
     # 모델이 기존 카드를 가리켰으면 그 카드를, 아니면 같은 제목의 카드를 갱신한다.

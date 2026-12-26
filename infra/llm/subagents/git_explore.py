@@ -9,7 +9,9 @@
 코드를 고치거나 커밋·PR을 만들지 않는다. 질문에 답하는 것까지만 한다.
 """
 
-import re
+import asyncio
+import os
+from collections.abc import Iterator
 from pathlib import Path
 
 from infra.integrations.git_workspace import GitWorkspaceError, cloned_repo
@@ -22,36 +24,67 @@ MAX_READ_CHARS = 6000
 MAX_GREP_MATCHES = 30
 
 
-def _safe_path(root: str, relative: str) -> Path | None:
-    """워크스페이스 밖으로 나가는 경로를 막는다.
+MAX_FILE_BYTES = 256 * 1024
+MAX_SEARCH_BYTES = 8 * 1024 * 1024
+MAX_SEARCH_FILES = 1000
+_PRIVATE_NAMES = {
+    ".git", ".ssh", ".aws", ".npmrc", ".netrc", ".pypirc", ".docker", ".kube", ".gnupg",
+    "credentials", "credentials.json", "secrets", "secrets.json", "id_rsa", "id_ed25519",
+}
+_PRIVATE_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".jks", ".keystore", ".tfstate")
 
-    임의 도구 호출 인자로 ``../../etc/passwd`` 같은 값이 들어올 수 있으므로,
-    다른 검증을 다 느슨하게 두더라도 이 escape 하나는 막아야 컨테이너의
-    다른 파일이 새어나가지 않는다.
-    """
+
+def _allowed_name(name: str) -> bool:
+    name = name.casefold()
+    return (
+        name not in _PRIVATE_NAMES
+        and not name.startswith((".env", "credentials.", "secrets.", "service-account."))
+        and not name.endswith(_PRIVATE_SUFFIXES)
+    )
+
+
+def _safe_path(root: str, relative: str) -> Path | None:
+    """목록, 읽기, 검색 모두 동일한 작업 디렉터리 안의 일반 파일만 사용한다."""
     try:
-        target = (Path(root) / relative).resolve()
+        target = Path(root).resolve()
+        path = Path(relative)
+        if path.is_absolute() or "\x00" in relative:
+            return None
+        for part in path.parts:
+            if part == ".." or not _allowed_name(part):
+                return None
+            target = target / part
+            if target.is_symlink():
+                return None
+        return target
     except (OSError, ValueError):
         return None
-    root_path = Path(root).resolve()
-    if target != root_path and root_path not in target.parents:
-        return None
-    return target
+
+
+def _files(base: Path) -> Iterator[Path]:
+    for folder, directories, files in os.walk(base, followlinks=False):
+        parent = Path(folder)
+        directories[:] = sorted(
+            name for name in directories
+            if _allowed_name(name) and not (parent / name).is_symlink()
+        )
+        for name in sorted(files):
+            path = parent / name
+            if _allowed_name(name) and not path.is_symlink() and path.is_file():
+                yield path
 
 
 def _list_files(root: str, sub_path: str) -> str:
     base = _safe_path(root, sub_path or ".")
-    if base is None or not base.exists():
+    if base is None or not base.is_dir():
         return "경로를 찾을 수 없습니다."
     entries: list[str] = []
-    for path in sorted(base.rglob("*")):
-        if ".git" in path.parts:
-            continue
-        if path.is_file():
-            entries.append(str(path.relative_to(root)))
+    root_path = Path(root).resolve()
+    for path in _files(base):
         if len(entries) >= MAX_FILES_LISTED:
             entries.append("... (생략)")
             break
+        entries.append(path.relative_to(root_path).as_posix())
     return "\n".join(entries) if entries else "파일이 없습니다."
 
 
@@ -60,44 +93,53 @@ def _read_file(root: str, path: str, *, read_paths: set[str] | None = None) -> s
     if target is None or not target.is_file():
         return "파일을 찾을 수 없습니다."
     try:
-        text = target.read_text(encoding="utf-8", errors="replace")
+        with target.open("rb") as source:
+            data = source.read(MAX_READ_CHARS * 4)
     except OSError:
         return "파일을 읽지 못했습니다."
+    if b"\x00" in data:
+        return "텍스트 파일만 읽을 수 있습니다."
+    text = data.decode("utf-8", errors="replace")[:MAX_READ_CHARS]
     if text.strip() and read_paths is not None:
         read_paths.add(target.relative_to(Path(root).resolve()).as_posix())
-    return text[:MAX_READ_CHARS]
+    return text
 
 
 def _grep(root: str, pattern: str) -> str:
-    try:
-        regex = re.compile(pattern)
-    except re.error:
-        return "정규식이 올바르지 않습니다."
+    if not pattern.strip() or len(pattern) > 200:
+        return "검색어는 1자에서 200자까지 입력해 주세요."
+    root_path = Path(root).resolve()
     matches: list[str] = []
-    for path in Path(root).rglob("*"):
-        if ".git" in path.parts or not path.is_file():
-            continue
+    remaining = MAX_SEARCH_BYTES
+    for index, path in enumerate(_files(root_path)):
+        if index >= MAX_SEARCH_FILES or remaining <= 0:
+            matches.append("검색 한도에 도달했습니다.")
+            break
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            with path.open("rb") as source:
+                data = source.read(min(remaining, MAX_FILE_BYTES))
         except OSError:
             continue
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            if regex.search(line):
-                matches.append(f"{path.relative_to(root)}:{line_no}: {line.strip()[:200]}")
+        remaining -= len(data)
+        if b"\x00" in data:
+            continue
+        for line_no, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), start=1):
+            if pattern in line:
+                matches.append(f"{path.relative_to(root_path)}:{line_no}: {line.strip()[:200]}")
                 if len(matches) >= MAX_GREP_MATCHES:
                     return "\n".join(matches)
-    return "\n".join(matches) if matches else "일치하는 결과가 없습니다."
+    return "\n".join(matches) if matches else "검색한 구간에서 일치하는 결과가 없습니다."
 
 
 def _build_tools(workspace: str, *, read_paths: set[str] | None = None) -> list[AgentTool]:
     async def list_files_tool(arguments: dict) -> str:
-        return _list_files(workspace, str(arguments.get("path", ".")))
+        return await asyncio.to_thread(_list_files, workspace, str(arguments.get("path", ".")))
 
     async def read_file_tool(arguments: dict) -> str:
-        return _read_file(workspace, str(arguments.get("path", "")), read_paths=read_paths)
+        return await asyncio.to_thread(_read_file, workspace, str(arguments.get("path", "")), read_paths=read_paths)
 
     async def grep_tool(arguments: dict) -> str:
-        return _grep(workspace, str(arguments.get("pattern", "")))
+        return await asyncio.to_thread(_grep, workspace, str(arguments.get("pattern", "")))
 
     return [
         AgentTool(
@@ -105,7 +147,8 @@ def _build_tools(workspace: str, *, read_paths: set[str] | None = None) -> list[
             description="워크스페이스의 파일 목록을 본다. path를 생략하면 루트부터 본다.",
             parameters={
                 "type": "object",
-                "properties": {"path": {"type": "string", "description": "하위 디렉토리 상대 경로"}},
+                "additionalProperties": False,
+                "properties": {"path": {"type": "string", "maxLength": 512, "description": "하위 디렉토리 상대 경로"}},
             },
             run=list_files_tool,
         ),
@@ -114,17 +157,19 @@ def _build_tools(workspace: str, *, read_paths: set[str] | None = None) -> list[
             description="파일 하나의 내용을 읽는다.",
             parameters={
                 "type": "object",
-                "properties": {"path": {"type": "string", "description": "레포 루트 기준 상대 경로"}},
+                "additionalProperties": False,
+                "properties": {"path": {"type": "string", "maxLength": 512, "description": "레포 루트 기준 상대 경로"}},
                 "required": ["path"],
             },
             run=read_file_tool,
         ),
         AgentTool(
             name="grep",
-            description="정규식으로 저장소 전체 파일 내용을 검색한다.",
+            description="텍스트 파일에서 입력 문자열과 정확히 일치하는 구간을 찾는다.",
             parameters={
                 "type": "object",
-                "properties": {"pattern": {"type": "string", "description": "검색할 정규식"}},
+                "additionalProperties": False,
+                "properties": {"pattern": {"type": "string", "maxLength": 200, "description": "검색할 문자열"}},
                 "required": ["pattern"],
             },
             run=grep_tool,

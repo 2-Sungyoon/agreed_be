@@ -30,10 +30,12 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 class LoginRequest(BaseModel):
     email: str = Field(
+        max_length=320,
         description="Agreed 가입 이메일",
         examples=["freelancer@example.com"],
     )
     password: str = Field(
+        max_length=128,
         description="비밀번호",
         examples=["demo-password"],
     )
@@ -213,22 +215,24 @@ async def signup(body: SignupRequest):
         422: VALIDATION_RESPONSE,
     },
 )
-async def demo_session(body: DemoSessionRequest):
+async def demo_session(body: DemoSessionRequest, request: Request):
     """로그인 화면이 아직 없을 때 Swagger에서 HttpOnly 세션을 만드는 임시 경로."""
 
     enabled = os.environ.get("DEMO_SESSION_ENABLED", "false").strip().lower() == "true"
-    if not enabled:
+    if not enabled or not request.client or request.client.host not in {"127.0.0.1", "::1"}:
         return fail("시연 세션은 현재 비활성화되어 있습니다.", 403)
     email = _normalize_email(body.email)
     if email is None:
         return fail("이메일 형식을 확인해 주세요.")
+    if not email.endswith("@agreed.local"):
+        return fail("시연은 @agreed.local 전용 계정을 사용해 주세요.", 403)
     user = await User.find_one(User.email == email)
     if user is None:
         user = User(
             name=body.name.strip(),
             email=email,
             phoneNumber=body.phoneNumber.strip(),
-            # 이 경로는 비밀번호 로그인을 우회하는 시연용 계정 생성이다.
+            isDemo=True,
             passwordHash=await run_in_threadpool(hash_password, secrets.token_urlsafe(32)),
         )
         try:
@@ -237,6 +241,8 @@ async def demo_session(body: DemoSessionRequest):
             user = await User.find_one(User.email == email)
             if user is None:
                 return fail("시연 계정을 만들지 못했습니다.", 500)
+    if not user.isDemo:
+        return fail("다른 시연 전용 주소를 사용해 주세요.", 403)
     return await _issue_session(user)
 
 

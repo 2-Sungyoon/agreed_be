@@ -45,7 +45,7 @@ class ContractReviewTest(unittest.TestCase):
             )
         cls.enterClassContext(patch.multiple(main, MONGODB_URL=uri, MONGODB_DB=name))
         cls.enterClassContext(patch.dict(os.environ, SESSION_COOKIE_SECURE="false", SESSION_COOKIE_SAMESITE="lax"))
-        cls.client = cls.enterClassContext(TestClient(main.app))
+        cls.client = cls.enterClassContext(TestClient(main.app, client=("127.0.0.1", 51000)))
 
     def signup(self):
         response = self.client.post("/api/auth/signup", json={
@@ -99,6 +99,37 @@ class ContractReviewTest(unittest.TestCase):
 
     def version(self):
         return self.client.get(self.path).json()["data"]["version"]
+
+    def test_demo_identity_cannot_replace_registered_account(self):
+        demo = f"{uuid4().hex}@agreed.local"
+        existing = self.db.users.find_one({"_id": self.owner})
+        self.db.users.update_one({"_id": self.owner}, {"$set": {"email": demo}})
+        with patch.dict(os.environ, DEMO_SESSION_ENABLED="true"):
+            for email in (demo, existing["email"]):
+                response = self.client.post("/api/auth/demo-session", json={"email": email})
+                self.assertEqual(403, response.status_code)
+                self.assertNotIn("set-cookie", response.headers)
+            first = self.client.post("/api/auth/demo-session", json={})
+            second = self.client.post("/api/auth/demo-session", json={})
+            self.assertEqual(200, first.status_code)
+            self.assertEqual(200, second.status_code)
+            self.assertEqual(first.json()["data"]["user"]["userId"], second.json()["data"]["user"]["userId"])
+            self.assertNotIn("isDemo", first.text)
+
+    def test_session_cookie_hash_expiration_and_logout(self):
+        raw = self.client.cookies.get("agreed_session")
+        stored = self.db.sessions.find_one({"userId": self.owner})
+        self.assertNotIn(raw, str(stored))
+        self.assertEqual(200, self.client.get("/api/auth/me").status_code)
+        response = self.client.post("/api/auth/logout")
+        self.assertIn("HttpOnly", response.headers["set-cookie"])
+        self.assertIsNone(self.db.sessions.find_one({"_id": stored["_id"]}))
+        self.assertEqual(401, self.client.get("/api/auth/me").status_code)
+        owner = self.signup()
+        self.db.sessions.update_one(
+            {"userId": owner}, {"$set": {"expiresAt": datetime(2000, 1, 1, tzinfo=timezone.utc)}}
+        )
+        self.assertEqual(401, self.client.get("/api/auth/me").status_code)
 
     def test_human_decision_preview_then_apply_and_retry_after_cleanup(self):
         rid = self.requirement(status="제안", decision=None)

@@ -38,7 +38,7 @@ async def _repo_for_project(
     if link is None or not link.repoFullName:
         return None, None
 
-    # 사용자가 등록한 PAT를 먼저 쓰고 없으면 서버 기본 토큰으로 떨어진다.
+    # 사용자가 등록한 PAT가 없으면 공개 저장소만 조회한다.
     connection = (
         await IntegrationConnection.find(
             IntegrationConnection.ownerId == str(owner_id),

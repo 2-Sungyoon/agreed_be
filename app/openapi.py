@@ -115,7 +115,11 @@ API가 많아 보이지만 **네 묶음**입니다. 위에서 아래로 한 방�
 
 로그인 화면이 아직 없을 때는 로컬 `.env`에 `DEMO_SESSION_ENABLED=true`를 넣고
 `POST /api/auth/demo-session`을 한 번 실행하면 같은 브라우저에 쿠키가 생깁니다.
+직접 연결한 로컬 주소에서만 `@agreed.local` 전용 시연 계정을 사용할 수 있습니다.
 운영에서는 반드시 `false`로 둡니다.
+
+쓰기 요청의 출처는 로그인 전에도 확인합니다. 요청 본문은 4 MiB가 상한입니다.
+허용되지 않은 브라우저 출처에는 403, 제한을 넘긴 요청에는 413을 반환합니다.
 
 ---
 
@@ -322,6 +326,8 @@ _ERROR_STATUS_BY_OPERATION: dict[tuple[str, str], tuple[int, ...]] = {
 _ERROR_DESCRIPTIONS = {
     400: "요청 내용을 처리할 수 없음",
     401: "로그인 필요",
+    403: "요청 출처 또는 접근 조건이 허용되지 않음",
+    413: "요청 본문이 허용 크기를 초과함",
     404: "대상을 찾을 수 없음",
     409: "기존 데이터와 충돌",
     422: "입력값 형식 오류",
@@ -391,6 +397,8 @@ def _api_error_response(status: int) -> dict[str, Any]:
     example = {
         400: "요청 내용을 확인해 주세요.",
         401: "로그인이 필요합니다.",
+        403: "허용되지 않은 출처의 요청입니다.",
+        413: "요청 본문은 4 MiB 이하로 보내 주세요.",
         404: "해당 대상을 찾을 수 없습니다.",
         409: "이미 존재하는 데이터입니다.",
         422: "입력값 형식을 확인해 주세요.",
@@ -582,6 +590,10 @@ def _patch_schema(schema: dict[str, Any]) -> None:
                 # DTO를 유지하고, 빈 schema만 공통 envelope로 보정한다.
                 if "200" in responses and not _has_documented_json_schema(responses["200"]):
                     responses["200"] = _success_response()
+
+            if method in {"post", "put", "patch", "delete"}:
+                for status in (403, 413):
+                    responses.setdefault(str(status), _api_error_response(status))
 
             if key != _SLACK_FILE_OPERATION:
                 for status in _ERROR_STATUS_BY_OPERATION.get(key, ()):
