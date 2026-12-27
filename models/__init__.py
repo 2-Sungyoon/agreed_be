@@ -6,6 +6,7 @@ from models.project import Project
 from models.project_material import ProjectMaterial
 from models.requirement import Requirement
 from models.session import Session
+from models.solution_checkpoint import SolutionCheckpoint
 from models.source_link import ProjectSourceLink
 from models.source_message import SourceMessage
 from models.ticket_decision import TicketDecision
@@ -21,6 +22,7 @@ DOCUMENT_MODELS = [
     ProjectSourceLink,
     SourceMessage,
     ClientRequest,
+    SolutionCheckpoint,
     TicketDecision,
     ProjectMaterial,
     AnalysisRun,
@@ -35,6 +37,7 @@ __all__ = [
     "ProjectSourceLink",
     "SourceMessage",
     "ClientRequest",
+    "SolutionCheckpoint",
     "TicketDecision",
     "ProjectMaterial",
     "AnalysisRun",

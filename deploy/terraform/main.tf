@@ -205,6 +205,8 @@ resource "aws_apprunner_service" "api" {
           DEMO_SESSION_ENABLED    = tostring(var.demo_session_enabled)
           AWS_REGION              = var.aws_region
           S3_BUCKET_NAME          = aws_s3_bucket.materials.bucket
+
+          SOLUTION_CHECKPOINT_ENABLED = tostring(var.solution_checkpoint_enabled)
         }
         runtime_environment_secrets = {
           DEEPSEEK_API_KEY      = aws_secretsmanager_secret.deepseek_api_key.arn

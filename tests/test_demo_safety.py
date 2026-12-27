@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from app.api.projects import (
     _attach_to_ticket,
@@ -38,24 +39,18 @@ class ReplyDecisionContextTest(unittest.TestCase):
 
 class TicketSolutionInvalidationTest(unittest.IsolatedAsyncioTestCase):
     async def test_follow_up_message_invalidates_cached_solution(self):
-        class Ticket:
-            sourceMessageIds = []
-            requestEvidence = []
-            solution = object()
-            updatedAt = None
-
-            async def save(self):
-                return None
-
-        ticket = Ticket()
-        message = SimpleNamespace(id="message-2")
+        ticket = SimpleNamespace(id="ticket", sourceMessageId="message-1")
+        message = SimpleNamespace(id="message-2", ownerId="user", projectId="project")
         item = SimpleNamespace(requestQuote="추가 요청입니다")
+        db = SimpleNamespace(update_one=AsyncMock())
+        with patch("app.api.projects.ClientRequest.get_pymongo_collection", return_value=db):
+            await _attach_to_ticket(ticket, message, item)
 
-        await _attach_to_ticket(ticket, message, item)
-
-        self.assertIsNone(ticket.solution)
-        self.assertEqual(ticket.sourceMessageIds, ["message-2"])
-        self.assertEqual(ticket.requestEvidence[0]["quote"], "추가 요청입니다")
+        query, update = db.update_one.await_args.args
+        self.assertEqual((query["ownerId"], query["projectId"]), ("user", "project"))
+        self.assertIsNone(update["$set"]["solution"])
+        self.assertNotIn("ticketStatus", update["$set"])
+        self.assertEqual(update["$addToSet"]["requestEvidence"]["quote"], item.requestQuote)
 
 
 class TicketAnalysisPayloadTest(unittest.TestCase):

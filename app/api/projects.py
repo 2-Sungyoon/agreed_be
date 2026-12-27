@@ -48,6 +48,7 @@ from infra.llm.subagents.dev_status import build_development_status
 from infra.llm.subagents.git_explore import ask_repository
 from infra.llm.subagents.reply_draft import build_reply_draft
 from infra.llm.solution import build_solution
+from infra.llm.solution_recovery import SolutionRecovery
 from infra.security.provider_tokens import TokenEncryptionError
 from infra.storage.s3 import get_object, has_s3, put_object
 from models import (
@@ -477,9 +478,11 @@ async def ticket_solution(
     하나로 종합한다(infra/llm/solution.py). 조언·근거·관련 파일에 더해
     개발 현황과 영향 분석, 답변 초안까지 함께 나온다.
 
-    한 번 만들면 저장하고 다음부터는 그대로 돌려준다. 티켓이 바뀌지 않는 한
-    달라질 이유가 없어서, 화면에 들어올 때마다 다시 만들면 토큰만 쓴다.
-    다시 만들려면 refresh=true를 준다.
+    일반 요청은 저장된 완료본이 있으면 그대로 반환한다. 계약이나 개발 현황을
+    다시 확인해 새로 만들려면 refresh=true를 준다. 이때 중간 결과도 사용하지 않는다.
+    분석 실패 시 200 응답의 data.retryable=true는 미완료를 뜻한다. refreshRequired가
+    참이면 기존 완료본이 있으므로 강제 갱신으로 재시도한다. 분석 도중 티켓이 바뀌어
+    409를 받으면 최신 티켓을 먼저 조회한다.
 
     여기 담기는 replyDraft는 AI가 만든 기본 초안 하나다. 사람이 말투를 바꿔
     다시 만든 초안은 /reply-draft가 만들고 TicketDecision.drafts에 들어간다.
@@ -499,7 +502,11 @@ async def ticket_solution(
         {"_id": {"$in": source_ids}},
     ).sort(SourceMessage.occurredAt).to_list()
     request_quotes = [e.quote for e in item.requestEvidence if e.quote.strip()]
+    # 완료본이 있으면 일반 요청은 위에서 반환하고 강제 갱신은 매번 새로 계산한다.
+    # 어느 쪽도 중간 결과를 다시 쓰지 않으므로 저장하지 않는다.
+    recovery = None if item.solution else SolutionRecovery(refresh=refresh)
     draft = await build_solution(
+        recovery=recovery,
         owner_id=item.ownerId,
         ticket_id=item.id,
         project_id=item.projectId,
@@ -530,7 +537,7 @@ async def ticket_solution(
             .to_list()
         )
         materials.extend(shared_materials)
-    item.solution = TicketSolution(
+    solution = TicketSolution(
         adviceMessage=draft.adviceMessage,
         adviceReason=draft.adviceReason,
         basisQuote=draft.basisQuote,
@@ -551,9 +558,36 @@ async def ticket_solution(
         ],
         generatedAt=_now(),
     )
-    item.updatedAt = _now()
-    await item.save()
-    return ok(item.solution.model_dump(mode="json"))
+    # 분석 중 도착한 후속 메시지나 다른 요청의 완료본을 덮어쓰지 않는다.
+    tickets = ClientRequest.get_pymongo_collection()
+    unchanged = {
+        "_id": item.id, "ownerId": item.ownerId, "projectId": item.projectId,
+        "updatedAt": {"$in": [item.updatedAt, None]},
+        "summaryTitle": item.summaryTitle, "requirement": item.requirement or {"$in": ["", None]},
+        "sourceMessageId": item.sourceMessageId,
+        "sourceMessageIds": item.sourceMessageIds or {"$in": [[], None]},
+        # 기존 문서의 인용 필드 순서가 달라도 동일하게 비교한다.
+        "$expr": {"$eq": [
+            {"$ifNull": ["$requestEvidence.quote", []]},
+            {"$literal": [e.quote for e in item.requestEvidence]},
+        ]},
+        "solution.generatedAt": item.solution.generatedAt if item.solution else None,
+    }
+    conflict = "분석 중 요청이 변경됐습니다. 최신 요청을 다시 확인해 주세요."
+    if draft.retryable:
+        if not await tickets.find_one(unchanged, {"_id": 1}):
+            return fail(conflict, 409)
+        # 이전 완료본은 유지한다. 부분 결과는 화면에만 보내고 재시도 방법을 알린다.
+        return ok({**solution.model_dump(mode="json"), "retryable": True,
+                   "refreshRequired": item.solution is not None})
+    result = await tickets.update_one(
+        unchanged, {"$set": {"solution": solution.model_dump(), "updatedAt": _now()}},
+    )
+    if not result.matched_count:
+        return fail(conflict, 409)
+    if recovery is not None:
+        await recovery.finish()
+    return ok(solution.model_dump(mode="json"))
 
 
 @router.post("/requests/{request_id}/checklist", tags=["request"])
@@ -638,9 +672,7 @@ async def update_ticket_status(
     item = await _owned_request(request_id, current_user.id)
     if item is None:
         return fail("요청을 찾을 수 없습니다.", 404)
-    item.ticketStatus = body.ticketStatus
-    item.updatedAt = _now()
-    await item.save()
+    await item.set({"ticketStatus": body.ticketStatus, "updatedAt": _now()})
     return ok(public_client_request(item))
 
 
@@ -985,16 +1017,20 @@ async def _attach_to_ticket(
     뒤따라온 메시지는 근거를 보태는 역할이다. 덮어쓰면 "로고 색 변경" 티켓이
     마지막 메시지 제목으로 바뀌어 사람이 추적을 잃는다.
     """
-    if message.id not in ticket.sourceMessageIds:
-        ticket.sourceMessageIds.append(message.id)
+    # 읽어 온 티켓이 오래됐어도 다른 후속 메시지와 사람이 정한 상태는 보존한다.
+    additions = {"sourceMessageIds": {"$each": [ticket.sourceMessageId, message.id]}}
+    changed = []
+    if message.id != ticket.sourceMessageId:
+        changed.append({"sourceMessageIds": {"$ne": message.id}})
     if item.requestQuote:
-        ticket.requestEvidence.append(
-            {"quote": item.requestQuote, "sourceMessageId": str(message.id)}
+        quote = {"quote": item.requestQuote, "sourceMessageId": str(message.id)}
+        additions["requestEvidence"] = quote
+        changed.append({"requestEvidence": {"$not": {"$elemMatch": quote}}})
+    if changed:
+        await ClientRequest.get_pymongo_collection().update_one(
+            {"_id": ticket.id, "ownerId": message.ownerId, "projectId": message.projectId, "$or": changed},
+            {"$addToSet": additions, "$set": {"solution": None, "updatedAt": _now()}},
         )
-    # 후속 고객 메시지가 붙으면 기존 솔루션은 더 이상 최신 맥락이 아니다.
-    ticket.solution = None
-    ticket.updatedAt = _now()
-    await ticket.save()
 
 
 def _category_from_title(title: str) -> TicketCategory:
@@ -1023,6 +1059,14 @@ async def _save_client_requests(
     ticketStatus는 건드리지 않는다. 사람이 done으로 바꿔둔 티켓이 재분석 때문에
     다시 열리면 안 된다.
     """
+    tickets = ClientRequest.get_pymongo_collection()
+    scope = {"ownerId": message.ownerId, "projectId": message.projectId, "sourceMessageId": message.id}
+    # 사람이 만든 티켓에는 분석 실행 ID가 없다. 같은 원문의 순번을 덮거나 삭제하지 않는다.
+    previous = {
+        row["requestOrdinal"]: row
+        async for row in tickets.find(scope, {"requestOrdinal": 1, "analysisRunId": 1})
+    }
+    manual = {number for number, row in previous.items() if not row.get("analysisRunId")}
     new_ordinal = 0
     for item in analyzed:
         if item.matchedTicketId:
@@ -1031,11 +1075,13 @@ async def _save_client_requests(
                 ClientRequest.ownerId == message.ownerId,
                 ClientRequest.projectId == message.projectId,
             )
-            if ticket is not None:
+            if ticket is not None and ticket.sourceMessageId != message.id:
                 await _attach_to_ticket(ticket, message, item)
                 continue
-            # 매칭된 티켓이 사라졌으면 새로 만든다.
+            # 같은 원문을 다시 분석해 자기 자신과 매칭된 경우도 해당 순번을 갱신한다.
 
+        while new_ordinal in manual:
+            new_ordinal += 1
         values = dict(
             analysisRunId=run.id,
             sourceChannel=message.sourceChannel,
@@ -1060,15 +1106,26 @@ async def _save_client_requests(
             ),
             updatedAt=_now(),
         )
-        existing = await ClientRequest.find_one(
-            ClientRequest.ownerId == message.ownerId,
-            ClientRequest.sourceMessageId == message.id,
-            ClientRequest.requestOrdinal == new_ordinal,
-        )
-        if existing:
-            for key, value in values.items():
-                setattr(existing, key, value)
-            await existing.save()
+        if new_ordinal in previous:
+            # 서버에서 갱신하는 순간의 후속 근거를 합친다. 달러로 시작하는 원문도 값으로 취급한다.
+            old_quotes = {"$ifNull": ["$requestEvidence", []]}
+            quotes = {"$concatArrays": [
+                {"$literal": values["requestEvidence"]},
+                {"$filter": {"input": old_quotes, "cond": {"$ne": ["$$this.sourceMessageId", str(message.id)]}}},
+            ]}
+            unchanged = {"$and": [
+                {"$eq": ["$summaryTitle", {"$literal": item.summaryTitle}]},
+                {"$eq": ["$requirement", {"$literal": item.summaryTitle}]},
+                {"$eq": [old_quotes, quotes]},
+            ]}
+            await tickets.update_one(
+                {**scope, "_id": previous[new_ordinal]["_id"]},
+                [{"$set": {
+                    **{key: {"$literal": value} for key, value in values.items()},
+                    "requestEvidence": quotes,
+                    "solution": {"$cond": [unchanged, "$solution", None]},
+                }}],
+            )
         else:
             await ClientRequest(
                 ownerId=message.ownerId,
@@ -1080,15 +1137,9 @@ async def _save_client_requests(
             ).insert()
         new_ordinal += 1
 
-    # 재분석에서 새 티켓 수가 줄면 앞선 분석이 남긴 카드를 지운다. 그대로 두면
-    # 원문에 없는 요청이 화면에 계속 남는다.
-    stale = await ClientRequest.find(
-        ClientRequest.ownerId == message.ownerId,
-        ClientRequest.sourceMessageId == message.id,
-        ClientRequest.requestOrdinal >= new_ordinal,
-    ).to_list()
-    for item in stale:
-        await item.delete()
+    stale = [row["_id"] for n, row in previous.items() if n >= new_ordinal and n not in manual]
+    if stale:
+        await tickets.delete_many({**scope, "_id": {"$in": stale}})
 
 
 async def analyze_source_run(run_id: str):

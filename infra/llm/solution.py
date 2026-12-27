@@ -13,7 +13,7 @@ infra/llm/orchestrator.py가 "원문 한 건 → 요청 N건"을 맡는다면, �
 조정은 코드가 하고 판단만 모델에 맡긴다. "근거를 대조하고, 현황을 보고,
 영향을 따지고, 종합한다"는 순서는 규칙이지 추론이 아니다.
 
-DB 쓰기는 여기서 하지 않는다. 값만 돌려주고 저장은 호출부가 한다.
+완성본은 호출부가 저장한다. 중간 분석은 요청별 복구 저장소가 있을 때만 남긴다.
 """
 
 import asyncio
@@ -26,7 +26,10 @@ from core.project_data import (
 from infra.llm.harness import run_json
 from infra.llm.prompts import SOLUTION_SYNTHESIS_SYSTEM_PROMPT
 from infra.llm.schemas import SolutionSynthesisResult
-from infra.llm.subagents.contract_match import FALLBACK_DECISION, match_against_contract
+from infra.llm.solution_recovery import SolutionRecovery, analysis_key
+from infra.llm.subagents.contract_match import (
+    FALLBACK_DECISION, ContractReviewInterrupted, match_against_contract,
+)
 from infra.llm.subagents.dev_status import build_development_status
 from infra.llm.subagents.impact import (
     build_feasibility, build_impact_analysis, format_development_status,
@@ -48,6 +51,7 @@ class SolutionDraft:
         advice_message: str,
         advice_reason: str,
         reply_draft: str,
+        retryable: bool = False,
     ) -> None:
         self.scopeDecision = scope_decision
         self.basisQuote = basis_quote
@@ -58,6 +62,7 @@ class SolutionDraft:
         self.adviceMessage = advice_message
         self.adviceReason = advice_reason
         self.replyDraft = reply_draft
+        self.retryable = retryable
 
 
 _NO_ADVICE = "자동 조언을 만들지 못했습니다. 원문과 계약을 직접 확인해 주세요."
@@ -110,6 +115,7 @@ async def build_solution(
     request_quote: str = "",
     raw_text: str = "",
     ticket_id: PydanticObjectId | None = None,
+    recovery: SolutionRecovery | None = None,
 ) -> SolutionDraft:
     """티켓 하나의 솔루션을 만든다. 어느 단계가 실패해도 나머지는 살린다."""
 
@@ -131,6 +137,7 @@ async def build_solution(
     contract, status = await asyncio.gather(
         contract_task, status_task, return_exceptions=True
     )
+    interrupted = isinstance(contract, (BaseException, ContractReviewInterrupted)) or contract is None
     if isinstance(contract, BaseException) or contract is None:
         decision, basis_quote, basis_document_id, reason = (
             FALLBACK_DECISION, "", "", "확인 가능한 근거가 부족합니다."
@@ -143,16 +150,36 @@ async def build_solution(
     if isinstance(status, BaseException):
         status = DevelopmentStatus.unavailable('lookup_failed', '개발 현황 조회 중 오류가 발생했습니다.')
 
-    # 2차: 개발 현황을 읽기 전용 컨텍스트로 받아 함께 돌린다.
-    impact, feasibility = await asyncio.gather(
-        build_impact_analysis(
-            summary_title=summary_title, requirement=requirement, development_status=status
-        ),
-        build_feasibility(
-            summary_title=summary_title, requirement=requirement, development_status=status
-        ),
-        return_exceptions=True,
-    )
+    # 계약과 개발 현황은 재요청마다 확인한다. 두 판단이 모두 완료된 경우만 재사용한다.
+    key = None
+    pair = None
+    if (recovery is not None and recovery.enabled() and ticket_id is not None
+            and status is not None and status.lookupStatus == "confirmed"
+            and decision != FALLBACK_DECISION):
+        key = analysis_key(
+            owner_id=owner_id, project_id=project_id, ticket_id=ticket_id,
+            title=summary_title, requirement=requirement, quote=request_quote, raw_text=raw_text,
+            decision=decision, document_id=basis_document_id, basis=basis_quote, status=status,
+        )
+        pair = await recovery.load(key)
+    if pair is not None:
+        impact, feasibility = pair.impact, pair.feasibility
+    else:
+        impact, feasibility = await asyncio.gather(
+            build_impact_analysis(
+                summary_title=summary_title, requirement=requirement, development_status=status
+            ),
+            build_feasibility(
+                summary_title=summary_title, requirement=requirement, development_status=status
+            ),
+            return_exceptions=True,
+        )
+        if (recovery is not None and key is not None
+                and isinstance(impact, ImpactAnalysis) and isinstance(feasibility, Feasibility)):
+            await recovery.save(key, impact, feasibility)
+    if status and status.lookupStatus in (None, "confirmed"):
+        if not isinstance(impact, ImpactAnalysis) or not isinstance(feasibility, Feasibility):
+            interrupted = True
     if isinstance(impact, BaseException):
         impact = None
     if isinstance(feasibility, BaseException) or feasibility is None:
@@ -185,4 +212,8 @@ async def build_solution(
         advice_message=synthesis.adviceMessage if synthesis else _NO_ADVICE,
         advice_reason=synthesis.adviceReason if synthesis else reason,
         reply_draft=synthesis.replyDraft if synthesis else "",
+        retryable=(
+            interrupted or (status is not None and status.lookupStatus == "lookup_failed")
+            or (decision != FALLBACK_DECISION and synthesis is None)
+        ),
     )

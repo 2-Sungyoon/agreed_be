@@ -66,8 +66,8 @@ async def build_feasibility(
     summary_title: str,
     requirement: str = "",
     development_status: DevelopmentStatus | None = None,
-) -> Feasibility:
-    """작업 가능 여부. 실패하면 needs_clarification으로 떨어진다.
+) -> Feasibility | None:
+    """작업 가능 여부. 호출 실패는 None으로 알려 호출부에서 확인 필요로 처리한다.
 
     모델을 못 불렀다고 feasible이라고 답하면 사람이 잘못된 확신을 갖는다.
     확인하지 못했다는 사실이 남아야 한다.
@@ -82,8 +82,6 @@ async def build_feasibility(
         schema=FeasibilityResult,
     )
     if result is None:
-        return Feasibility(
-            verdict="needs_clarification",
-            reason="자동 판단을 하지 못했습니다. 직접 확인이 필요합니다.",
-        )
+        # 호출 실패와 정상적인 확인 요청은 호출부에서 구분한다.
+        return None
     return Feasibility(**result.model_dump())

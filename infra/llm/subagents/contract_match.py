@@ -179,14 +179,19 @@ def _build_tools(
     return tools, evidence
 
 
-def _review_needed(reason: str) -> ContractMatchResult:
-    return ContractMatchResult(decision=FALLBACK_DECISION, reason=reason)
+class ContractReviewInterrupted(ContractMatchResult):
+    """조회/실행 실패로 보류한 결과. 모델이 정하는 판정 필드와 분리한다."""
+
+
+def _review_needed(reason: str, *, interrupted: bool = False) -> ContractMatchResult:
+    result = ContractReviewInterrupted if interrupted else ContractMatchResult
+    return result(decision=FALLBACK_DECISION, reason=reason)
 
 
 def _verify(result: ContractMatchResult, evidence: ContractEvidence) -> ContractMatchResult:
     """판정과 인용을 조회 상태 및 실제 반환 구간과 함께 확인한다."""
     if reason := _CONTRACT_LOOKUP_REASONS.get(evidence.contract_state):
-        return _review_needed(reason)
+        return _review_needed(reason, interrupted=evidence.contract_state == 'failed')
 
     if result.decision == 'EXTRA_REQUEST' and (
         evidence.contract_state != 'read' or result.documentId != evidence.contract_id
@@ -236,5 +241,5 @@ async def match_against_contract(
     if result is None:
         return _review_needed(_CONTRACT_LOOKUP_REASONS.get(
             evidence.contract_state, '자동 계약 대조를 완료하지 못했습니다. 다시 시도하거나 직접 확인해 주세요.'
-        ))
+        ), interrupted=evidence.contract_state != 'missing')
     return _verify(result, evidence)

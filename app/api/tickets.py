@@ -490,12 +490,23 @@ async def save_decision(
             )
             await target.insert()
         else:
-            target.summaryTitle = proposal.title
-            target.category = proposal.category
-            target.requirement = proposal.requirement
-            target.currentSummary = proposal.summary
-            target.updatedAt = _now()
-            await target.save()
+            # 분류와 표시용 요약만 바꾼 경우 보관 중인 분석은 그대로 둔다.
+            title = {"$literal": proposal.title}
+            requirement = {"$literal": proposal.requirement}
+            unchanged = {"$and": [
+                {"$eq": ["$summaryTitle", title]},
+                {"$eq": [{"$ifNull": ["$requirement", ""]}, requirement]},
+            ]}
+            result = await ClientRequest.get_pymongo_collection().update_one(
+                {"_id": target.id, "ownerId": current_user.id, "projectId": ticket.projectId},
+                [{"$set": {
+                    "summaryTitle": title, "requirement": requirement, "category": proposal.category,
+                    "currentSummary": {"$literal": proposal.summary}, "updatedAt": _now(),
+                    "solution": {"$cond": [unchanged, "$solution", None]},
+                }}],
+            )
+            if not result.matched_count:
+                return fail("티켓이 변경됐습니다. 다시 확인해 주세요.", 409)
     elif body.handling == "ignore":
         await _remove_created_target(existing, ticket.id)
         target = None

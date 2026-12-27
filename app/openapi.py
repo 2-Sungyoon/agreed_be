@@ -301,7 +301,7 @@ _ERROR_STATUS_BY_OPERATION: dict[tuple[str, str], tuple[int, ...]] = {
     ("/api/projects/{project_id}/messages", "get"): (401, 404, 422),
     ("/api/projects/{project_id}/context", "get"): (401, 404, 422),
     ("/api/requests/{request_id}", "get"): (401, 404, 422),
-    ("/api/requests/{request_id}/solution", "post"): (401, 404, 422, 502),
+    ("/api/requests/{request_id}/solution", "post"): (401, 404, 409, 422, 502),
     ("/api/requests/{request_id}/checklist", "post"): (401, 404, 422),
     ("/api/requests/{request_id}/reply-draft", "post"): (401, 404, 422),
     ("/api/tickets", "get"): (401, 422),
