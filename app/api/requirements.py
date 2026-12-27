@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from app.auth import get_current_user
 from app.public_data import public_requirement
 from app.response import fail, ok
-from core.domain import Decision, RequirementStatus
+from core.domain import Decision, RequirementStatus, status_change
 from core.state_machine import TRANSITIONS, transition
 from models import Requirement
 from models.user import User
@@ -68,10 +68,12 @@ async def change_status(
         return fail("해당 요구사항을 찾을 수 없습니다.", 404)
 
     try:
-        requirement.status = transition(requirement.status, body.to)
+        next_status = transition(requirement.status, body.to)
     except ValueError as error:
         return fail(str(error))
 
+    requirement.history.append(status_change(requirement.status, next_status, by_human=True))
+    requirement.status = next_status
     if body.decision is not None:
         requirement.decision = body.decision
 

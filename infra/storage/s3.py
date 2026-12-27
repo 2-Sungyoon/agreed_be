@@ -11,12 +11,14 @@ has_s3()가 False를 돌려주고 호출부가 저장을 건너뛴다 — 파일
 """
 
 import os
+from contextlib import closing
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 _BUCKET = os.environ.get("S3_BUCKET_NAME", "")
 _client = None
+MAX_ORIGINAL_BYTES = 10 * 1024 * 1024
 
 
 def has_s3() -> bool:
@@ -32,7 +34,7 @@ def _get_client():
 
 def put_object(key: str, data: bytes, content_type: str | None = None) -> str | None:
     """업로드에 성공하면 key를, 실패하거나 버킷이 없으면 None을 돌려준다."""
-    if not has_s3():
+    if not has_s3() or len(data) > MAX_ORIGINAL_BYTES:
         return None
     try:
         kwargs: dict = {"Bucket": _BUCKET, "Key": key, "Body": data}
@@ -49,6 +51,10 @@ def get_object(key: str) -> bytes | None:
         return None
     try:
         response = _get_client().get_object(Bucket=_BUCKET, Key=key)
-        return response["Body"].read()
+        with closing(response["Body"]) as stream:
+            if response.get("ContentLength", 0) > MAX_ORIGINAL_BYTES:
+                return None
+            data = stream.read(MAX_ORIGINAL_BYTES + 1)
+            return data if len(data) <= MAX_ORIGINAL_BYTES else None
     except (BotoCoreError, ClientError):
         return None

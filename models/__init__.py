@@ -1,4 +1,4 @@
-from models.contract import Contract
+from models.contract import Contract, ContractPreview
 from models.analysis_run import AnalysisRun
 from models.client_request import ClientRequest
 from models.integration import IntegrationConnection
@@ -6,6 +6,7 @@ from models.project import Project
 from models.project_material import ProjectMaterial
 from models.requirement import Requirement
 from models.session import Session
+from models.solution_checkpoint import SolutionCheckpoint
 from models.source_link import ProjectSourceLink
 from models.source_message import SourceMessage
 from models.ticket_decision import TicketDecision
@@ -16,10 +17,12 @@ DOCUMENT_MODELS = [
     User,
     Session,
     Contract,
+    ContractPreview,
     Project,
     ProjectSourceLink,
     SourceMessage,
     ClientRequest,
+    SolutionCheckpoint,
     TicketDecision,
     ProjectMaterial,
     AnalysisRun,
@@ -29,10 +32,12 @@ DOCUMENT_MODELS = [
 
 __all__ = [
     "Contract",
+    "ContractPreview",
     "Project",
     "ProjectSourceLink",
     "SourceMessage",
     "ClientRequest",
+    "SolutionCheckpoint",
     "TicketDecision",
     "ProjectMaterial",
     "AnalysisRun",

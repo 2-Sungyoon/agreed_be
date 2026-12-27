@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import json
 import re
 import time
 from dataclasses import dataclass
@@ -24,6 +25,13 @@ GMAIL_SCOPES = ("https://www.googleapis.com/auth/gmail.readonly",)
 # Gmail은 사용자당 초당 250 quota unit을 준다. messages.get이 건당 5 unit이라
 # 100개를 한꺼번에 던지면 버스트가 500 unit이 되어 429가 돌아온다.
 MESSAGE_FETCH_CONCURRENCY = 10
+MAX_GMAIL_ATTACHMENT_BYTES = 10 * 1024 * 1024
+# 첨부 데이터는 base64로 확장된다. JSON 전체의 수신량과 복원한 파일 크기를 따로 검사한다.
+MAX_GMAIL_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class GmailPayloadTooLarge(IntegrationError):
+    """첨부나 메시지 JSON이 허용 크기를 넘었다."""
 
 
 class GmailAuthError(IntegrationError):
@@ -57,8 +65,12 @@ def build_auth_url(*, client_id: str, redirect_uri: str, state: str) -> str:
 def _json_object(response: httpx.Response, service: str) -> dict[str, Any]:
     if not response.is_success:
         raise IntegrationError(f"{service} 요청이 실패했습니다. ({response.status_code})")
+    return _json_body(response.content, service)
+
+
+def _json_body(content: bytes | bytearray, service: str) -> dict[str, Any]:
     try:
-        payload = response.json()
+        payload = json.loads(content)
     except ValueError as error:
         raise IntegrationError(
             f"{service}가 올바른 JSON을 반환하지 않았습니다."
@@ -158,15 +170,22 @@ async def _gmail_get(
     access_token: str,
 ) -> dict[str, Any]:
     try:
-        response = await client.get(
-            f"{GMAIL_API_BASE_URL}/{path}",
+        async with client.stream(
+            "GET", f"{GMAIL_API_BASE_URL}/{path}",
             headers={"Authorization": f"Bearer {access_token}"},
-        )
+        ) as response:
+            if response.status_code == 401:
+                raise GmailAuthError("Gmail이 인증을 거부했습니다.")
+            if not response.is_success:
+                raise IntegrationError(f"Gmail 요청이 실패했습니다. ({response.status_code})")
+            content = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                if len(content) + len(chunk) > MAX_GMAIL_RESPONSE_BYTES:
+                    raise GmailPayloadTooLarge("Gmail 응답 크기가 허용 범위를 넘었습니다.")
+                content.extend(chunk)
     except httpx.HTTPError as error:
         raise IntegrationError("Gmail에 연결하지 못했습니다.") from error
-    if response.status_code == 401:
-        raise GmailAuthError("Gmail이 인증을 거부했습니다.")
-    return _json_object(response, "Gmail")
+    return _json_body(content, "Gmail")
 
 
 def _header(message: dict[str, Any], name: str) -> str:
@@ -401,11 +420,16 @@ async def fetch_attachment(
     data = payload.get("data")
     if not isinstance(data, str):
         raise IntegrationError("Gmail 첨부 응답 형식이 올바르지 않습니다.")
+    if len(data) > 4 * ((MAX_GMAIL_ATTACHMENT_BYTES + 2) // 3):
+        raise GmailPayloadTooLarge("첨부 파일 크기가 허용 범위를 넘었습니다.")
+    content = _decode_base64url_bytes(data)
+    if len(content) > MAX_GMAIL_ATTACHMENT_BYTES:
+        raise GmailPayloadTooLarge("첨부 파일 크기가 허용 범위를 넘었습니다.")
     return DownloadedGmailAttachment(
         attachmentId=attachment_id,
         fileName=file_name,
         contentType=mime_type,
-        content=_decode_base64url_bytes(data),
+        content=content,
     )
 
 

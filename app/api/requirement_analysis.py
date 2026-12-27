@@ -103,7 +103,7 @@ async def requirement_questions(
     try:
         questions = await build_questions(await _requirement_text(project, requirement, current_user.id))
     except Exception:
-        logger.exception("확인 질문 생성 실패 (requirement=%s)", requirement_id)
+        logger.error("확인 질문 생성 실패 (requirement=%s)", requirement_id)
         return fail("확인 질문을 만들지 못했습니다. 다시 시도해 주세요.", 502)
     return ok({"questions": questions})
 
@@ -131,7 +131,7 @@ async def requirement_reply(
             decision=body.decision,
         )
     except Exception:
-        logger.exception("답변 초안 생성 실패 (requirement=%s)", requirement_id)
+        logger.error("답변 초안 생성 실패 (requirement=%s)", requirement_id)
         return fail("답변 초안을 만들지 못했습니다. 다시 시도해 주세요.", 502)
     return ok({"draft": draft})
 

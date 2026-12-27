@@ -22,7 +22,7 @@ def is_grounded(utterances: Sequence[Utterance], evidence: Evidence) -> bool:
     """인용문이 해당 발화 원문에 실제로 존재하는지 확인한다."""
     for utterance in utterances:
         if utterance.index == evidence.utteranceIndex:
-            return normalize(evidence.quote) in normalize(utterance.text)
+            return is_quote_in(utterance.text, evidence.quote)
     return False
 
 
@@ -44,4 +44,5 @@ def is_quote_in(text: str, quote: str) -> bool:
     본문에 적용한다. 모델이 계약서 문구를 옮기며 공백을 바꾸는 일이 잦아서
     정규화 후 비교한다. 빈 인용은 근거로 치지 않는다.
     """
-    return bool(quote.strip()) and normalize(quote) in normalize(text)
+    normalized_quote = normalize(quote)
+    return bool(normalized_quote) and normalized_quote in normalize(text)

@@ -50,8 +50,8 @@ resource "aws_secretsmanager_secret" "integration_token_key" {
   recovery_window_in_days = 0
 }
 
-# 사용자가 자기 PAT를 등록하지 않았을 때 쓰는 기본 토큰이다. 비워두면 공개
-# 저장소만 clone된다.
+# 기존 환경의 비밀 리소스를 삭제하지 않기 위해 정의를 유지한다.
+# 런타임 역할과 App Runner 환경에는 공용 토큰을 연결하지 않는다.
 resource "aws_secretsmanager_secret" "github_token" {
   name                    = "${var.service_name}/github-token"
   recovery_window_in_days = 0
@@ -157,7 +157,6 @@ resource "aws_iam_role_policy" "apprunner_runtime" {
         aws_secretsmanager_secret.google_client_secret.arn,
         aws_secretsmanager_secret.slack_client_secret.arn,
         aws_secretsmanager_secret.integration_token_key.arn,
-        aws_secretsmanager_secret.github_token.arn,
       ]
       }, {
       Effect   = "Allow"
@@ -206,13 +205,14 @@ resource "aws_apprunner_service" "api" {
           DEMO_SESSION_ENABLED    = tostring(var.demo_session_enabled)
           AWS_REGION              = var.aws_region
           S3_BUCKET_NAME          = aws_s3_bucket.materials.bucket
+
+          SOLUTION_CHECKPOINT_ENABLED = tostring(var.solution_checkpoint_enabled)
         }
         runtime_environment_secrets = {
           DEEPSEEK_API_KEY      = aws_secretsmanager_secret.deepseek_api_key.arn
           GOOGLE_CLIENT_SECRET  = aws_secretsmanager_secret.google_client_secret.arn
           SLACK_CLIENT_SECRET   = aws_secretsmanager_secret.slack_client_secret.arn
           INTEGRATION_TOKEN_KEY = aws_secretsmanager_secret.integration_token_key.arn
-          GITHUB_TOKEN          = aws_secretsmanager_secret.github_token.arn
         }
       }
     }

@@ -20,14 +20,14 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.slack import SAFE_INLINE_IMAGE_TYPES
 from app.auth import get_current_user
+from app.contract_review import ApplyRequest, ContractReview, PreviewRequest
 from app.integration_store import (
     access_token, github_connection, latest_gmail_connection, slack_connection,
 )
-from app.public_data import public_material, public_project
+from app.public_data import public_contract, public_material, public_project
 from app.requirement_sync import sync_requirements_from_requests
 from app.response import fail, ok
 from core.channel_data import RawEmail
-from core.contract_ops import apply_to_contract, diff_contract
 from core.domain import ContractState
 from core.project_data import (
     DevelopmentStatus, DocumentType, ProcessingStatus, ProjectSort, ProjectStatus,
@@ -35,8 +35,9 @@ from core.project_data import (
 )
 from infra.document_text import extract_document_text
 from infra.integrations import IntegrationError
+from infra.integrations.git_workspace import valid_repository_name
 from infra.integrations.gmail import (
-    GMAIL_SCOPES, fetch_attachment, fetch_message_attachment, fetch_recent, refresh_access_token,
+    GMAIL_SCOPES, MAX_GMAIL_ATTACHMENT_BYTES, fetch_attachment, fetch_message_attachment, fetch_recent, refresh_access_token,
 )
 from infra.integrations.slack import fetch_file, fetch_history
 from infra.llm.client import EXTRACT_MODEL
@@ -47,11 +48,12 @@ from infra.llm.subagents.dev_status import build_development_status
 from infra.llm.subagents.git_explore import ask_repository
 from infra.llm.subagents.reply_draft import build_reply_draft
 from infra.llm.solution import build_solution
+from infra.llm.solution_recovery import SolutionRecovery
 from infra.security.provider_tokens import TokenEncryptionError
 from infra.storage.s3 import get_object, has_s3, put_object
 from models import (
     AnalysisRun, ClientRequest, Contract, Project, ProjectMaterial,
-    ProjectSourceLink, Requirement, SourceMessage, TicketDecision,
+    ProjectSourceLink, SourceMessage, TicketDecision,
 )
 from models.client_request import public_client_request, ticket_code
 from models.integration import IntegrationConnection
@@ -134,10 +136,6 @@ class GitAskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
 
 
-class ContractApplyRequest(BaseModel):
-    requirementId: PydanticObjectId
-
-
 class MaterialDiscoveryRequest(BaseModel):
     """화면이 이미 받아온 메일 목록에서 첨부만 자료로 등록한다.
 
@@ -154,69 +152,75 @@ async def get_owned_project(project_id: PydanticObjectId, user: User | None) -> 
     return await Project.find_one(Project.id == project_id, Project.ownerId == user.id)
 
 
-async def _active_ticket_count(project_id: PydanticObjectId, owner_id: PydanticObjectId) -> int:
-    return await ClientRequest.find(
-        ClientRequest.ownerId == owner_id,
-        ClientRequest.projectId == project_id,
-        ClientRequest.ticketStatus == "active",
-    ).count()
+async def _project_cards(projects: list[Project], owner_id: PydanticObjectId) -> list[dict]:
+    """프로젝트 수와 무관하게 세 컬렉션만 집계하고 입력 순서대로 카드를 만든다."""
+    if not projects:
+        return []
+    scope = {"ownerId": owner_id, "projectId": {"$in": [p.id for p in projects]}}
+    tickets = await ClientRequest.aggregate([
+        {"$match": {**scope, "ticketStatus": "active"}},
+        {"$group": {"_id": "$projectId", "active": {"$sum": 1}}},
+    ]).to_list()
+    links = await ProjectSourceLink.aggregate([
+        {"$match": {**scope, "sourceChannel": "GITHUB"}},
+        {"$group": {"_id": "$projectId", "repo": {"$first": "$repoFullName"}}},
+    ]).to_list()
+    # 한 원문에 여러 요청이 붙을 수 있다. 발송 완료한 결정이 하나라도 있으면
+    # 해당 원문은 답변 완료로 본다. 메시지 원문은 프로젝트별 최신 한 건만 반환한다.
+    messages = await SourceMessage.aggregate([
+        {"$match": {**scope, "direction": "RECEIVED"}},
+        {"$sort": {"projectId": 1, "occurredAt": -1}},
+        {"$lookup": {
+            "from": TicketDecision.Settings.name,
+            "localField": "_id",
+            "foreignField": "sourceMessageId",
+            "let": {"project": "$projectId"},
+            "pipeline": [
+                {"$match": {
+                    "ownerId": owner_id,
+                    "sentAt": {"$ne": None},
+                    "$expr": {"$eq": ["$projectId", "$$project"]},
+                }},
+                {"$limit": 1},
+                {"$project": {"_id": 1}},
+            ],
+            "as": "answered",
+        }},
+        {"$group": {
+            "_id": "$projectId",
+            "unanswered": {"$sum": {"$cond": [{"$eq": [{"$size": "$answered"}, 0]}, 1, 0]}},
+            "last": {"$first": "$rawText"},
+            "occurred": {"$first": "$occurredAt"},
+        }},
+    ]).to_list()
 
-
-def _count_unanswered_messages(messages: list[SourceMessage], decisions: list[TicketDecision]) -> int:
-    """발송 완료 표시가 없는 고객 인바운드 원문 수를 센다."""
-
-    answered_message_ids = {
-        decision.sourceMessageId for decision in decisions if decision.sentAt is not None
-    }
-    return sum(message.id not in answered_message_ids for message in messages)
-
-
-async def _unanswered_message_count(
-    project_id: PydanticObjectId, owner_id: PydanticObjectId
-) -> int:
-    messages = await SourceMessage.find(
-        SourceMessage.ownerId == owner_id,
-        SourceMessage.projectId == project_id,
-        SourceMessage.direction == "RECEIVED",
-    ).to_list()
-    decisions = await TicketDecision.find(
-        TicketDecision.ownerId == owner_id,
-        TicketDecision.projectId == project_id,
-    ).to_list()
-    return _count_unanswered_messages(messages, decisions)
+    active = {row["_id"]: row["active"] for row in tickets}
+    github = {row["_id"]: row["repo"] for row in links}
+    inbound = {row["_id"]: row for row in messages}
+    cards = []
+    for project in projects:
+        ticket_count = active.get(project.id, 0)
+        # 기존 unansweredRequestCount는 활성 티켓 수를 뜻하므로 호환성을 유지한다.
+        data = public_project(project, ticket_count)
+        summary = inbound.get(project.id, {})
+        occurred = summary.get("occurred")
+        data.update({
+            "clientEmail": project.clientEmail or "",
+            "githubRepo": github.get(project.id),
+            "lastMessage": (summary.get("last") or "").strip(),
+            "lastMessageAt": (
+                occurred.isoformat() + ("Z" if occurred.tzinfo is None else "")
+                if occurred else data["updatedAt"]
+            ),
+            "activeTicketCount": ticket_count,
+            "unansweredMessageCount": summary.get("unanswered", 0),
+        })
+        cards.append(data)
+    return cards
 
 
 async def _project_card(project: Project, owner_id: PydanticObjectId) -> dict:
-    """프로토타입 목록이 요구하는 마지막 메시지와 GitHub 연결을 함께 준다."""
-
-    active_ticket_count = await _active_ticket_count(project.id, owner_id)
-    unanswered_message_count = await _unanswered_message_count(project.id, owner_id)
-    # 기존 unansweredRequestCount는 활성 티켓 수를 뜻하므로 호환성을 유지한다.
-    data = public_project(project, active_ticket_count)
-    github = await ProjectSourceLink.find_one(
-        ProjectSourceLink.ownerId == owner_id,
-        ProjectSourceLink.projectId == project.id,
-        ProjectSourceLink.sourceChannel == "GITHUB",
-    )
-    last_message = await SourceMessage.find_one(
-        SourceMessage.ownerId == owner_id,
-        SourceMessage.projectId == project.id,
-        SourceMessage.direction == "RECEIVED",
-        sort=[("occurredAt", -1)],
-    )
-    data.update({
-        "clientEmail": project.clientEmail or "",
-        "githubRepo": github.repoFullName if github else None,
-        "lastMessage": last_message.rawText.strip() if last_message else "",
-        "lastMessageAt": (
-            last_message.occurredAt.isoformat()
-            + ("Z" if last_message.occurredAt.tzinfo is None else "")
-            if last_message else data["updatedAt"]
-        ),
-        "activeTicketCount": active_ticket_count,
-        "unansweredMessageCount": unanswered_message_count,
-    })
-    return data
+    return (await _project_cards([project], owner_id))[0]
 
 
 async def _project_or_404(project_id: PydanticObjectId, user: User | None):
@@ -260,7 +264,7 @@ async def list_projects(
         projects.sort(key=lambda p: p.updatedAt, reverse=True)
     else:
         projects.sort(key=lambda p: p.createdAt, reverse=True)
-    return ok([await _project_card(project, current_user.id) for project in projects])
+    return ok(await _project_cards(projects, current_user.id))
 
 
 @router.get("/projects/{project_id}", tags=["project"])
@@ -324,7 +328,10 @@ async def request_detail(request_id: PydanticObjectId, current_user: User | None
     item = await ClientRequest.find_one(ClientRequest.id == request_id, ClientRequest.ownerId == current_user.id)
     if item is None:
         return fail("요청을 찾을 수 없습니다.", 404)
-    message = await SourceMessage.find_one(SourceMessage.id == item.sourceMessageId, SourceMessage.ownerId == current_user.id)
+    message = await SourceMessage.find_one(
+        SourceMessage.id == item.sourceMessageId, SourceMessage.ownerId == current_user.id,
+        SourceMessage.projectId == item.projectId,
+    )
     data = public_client_request(item)
     data.update({
         "requestEvidence": [e.model_dump(mode="json") for e in item.requestEvidence],
@@ -471,9 +478,11 @@ async def ticket_solution(
     하나로 종합한다(infra/llm/solution.py). 조언·근거·관련 파일에 더해
     개발 현황과 영향 분석, 답변 초안까지 함께 나온다.
 
-    한 번 만들면 저장하고 다음부터는 그대로 돌려준다. 티켓이 바뀌지 않는 한
-    달라질 이유가 없어서, 화면에 들어올 때마다 다시 만들면 토큰만 쓴다.
-    다시 만들려면 refresh=true를 준다.
+    일반 요청은 저장된 완료본이 있으면 그대로 반환한다. 계약이나 개발 현황을
+    다시 확인해 새로 만들려면 refresh=true를 준다. 이때 중간 결과도 사용하지 않는다.
+    분석 실패 시 200 응답의 data.retryable=true는 미완료를 뜻한다. refreshRequired가
+    참이면 기존 완료본이 있으므로 강제 갱신으로 재시도한다. 분석 도중 티켓이 바뀌어
+    409를 받으면 최신 티켓을 먼저 조회한다.
 
     여기 담기는 replyDraft는 AI가 만든 기본 초안 하나다. 사람이 말투를 바꿔
     다시 만든 초안은 /reply-draft가 만들고 TicketDecision.drafts에 들어간다.
@@ -489,11 +498,17 @@ async def ticket_solution(
     source_ids = list(dict.fromkeys([item.sourceMessageId, *item.sourceMessageIds]))
     messages = await SourceMessage.find(
         SourceMessage.ownerId == item.ownerId,
+        SourceMessage.projectId == item.projectId,
         {"_id": {"$in": source_ids}},
     ).sort(SourceMessage.occurredAt).to_list()
     request_quotes = [e.quote for e in item.requestEvidence if e.quote.strip()]
+    # 완료본이 있으면 일반 요청은 위에서 반환하고 강제 갱신은 매번 새로 계산한다.
+    # 어느 쪽도 중간 결과를 다시 쓰지 않으므로 저장하지 않는다.
+    recovery = None if item.solution else SolutionRecovery(refresh=refresh)
     draft = await build_solution(
+        recovery=recovery,
         owner_id=item.ownerId,
+        ticket_id=item.id,
         project_id=item.projectId,
         summary_title=item.summaryTitle or "제목 없는 요청",
         requirement="\n".join([item.requirement, *request_quotes]).strip(),
@@ -522,7 +537,7 @@ async def ticket_solution(
             .to_list()
         )
         materials.extend(shared_materials)
-    item.solution = TicketSolution(
+    solution = TicketSolution(
         adviceMessage=draft.adviceMessage,
         adviceReason=draft.adviceReason,
         basisQuote=draft.basisQuote,
@@ -543,9 +558,36 @@ async def ticket_solution(
         ],
         generatedAt=_now(),
     )
-    item.updatedAt = _now()
-    await item.save()
-    return ok(item.solution.model_dump(mode="json"))
+    # 분석 중 도착한 후속 메시지나 다른 요청의 완료본을 덮어쓰지 않는다.
+    tickets = ClientRequest.get_pymongo_collection()
+    unchanged = {
+        "_id": item.id, "ownerId": item.ownerId, "projectId": item.projectId,
+        "updatedAt": {"$in": [item.updatedAt, None]},
+        "summaryTitle": item.summaryTitle, "requirement": item.requirement or {"$in": ["", None]},
+        "sourceMessageId": item.sourceMessageId,
+        "sourceMessageIds": item.sourceMessageIds or {"$in": [[], None]},
+        # 기존 문서의 인용 필드 순서가 달라도 동일하게 비교한다.
+        "$expr": {"$eq": [
+            {"$ifNull": ["$requestEvidence.quote", []]},
+            {"$literal": [e.quote for e in item.requestEvidence]},
+        ]},
+        "solution.generatedAt": item.solution.generatedAt if item.solution else None,
+    }
+    conflict = "분석 중 요청이 변경됐습니다. 최신 요청을 다시 확인해 주세요."
+    if draft.retryable:
+        if not await tickets.find_one(unchanged, {"_id": 1}):
+            return fail(conflict, 409)
+        # 이전 완료본은 유지한다. 부분 결과는 화면에만 보내고 재시도 방법을 알린다.
+        return ok({**solution.model_dump(mode="json"), "retryable": True,
+                   "refreshRequired": item.solution is not None})
+    result = await tickets.update_one(
+        unchanged, {"$set": {"solution": solution.model_dump(), "updatedAt": _now()}},
+    )
+    if not result.matched_count:
+        return fail(conflict, 409)
+    if recovery is not None:
+        await recovery.finish()
+    return ok(solution.model_dump(mode="json"))
 
 
 @router.post("/requests/{request_id}/checklist", tags=["request"])
@@ -630,9 +672,7 @@ async def update_ticket_status(
     item = await _owned_request(request_id, current_user.id)
     if item is None:
         return fail("요청을 찾을 수 없습니다.", 404)
-    item.ticketStatus = body.ticketStatus
-    item.updatedAt = _now()
-    await item.save()
+    await item.set({"ticketStatus": body.ticketStatus, "updatedAt": _now()})
     return ok(public_client_request(item))
 
 
@@ -847,9 +887,7 @@ async def create_source_link(
             return fail("연결된 Slack 워크스페이스를 찾을 수 없습니다.", 404)
         body.connectionId = body.connectionId or connection.externalId
     else:
-        # GITHUB. OAuth 연동이 아니라 서버 GITHUB_TOKEN으로 clone하므로
-        # provider 연결 확인이 필요 없다. 형식만 검증한다.
-        if not body.repoFullName or body.repoFullName.count("/") != 1:
+        if not body.repoFullName or not valid_repository_name(body.repoFullName):
             return fail("레포 이름은 owner/repo 형식이어야 합니다.")
         body.locatorKey = body.repoFullName
     link = ProjectSourceLink(ownerId=current_user.id, projectId=project.id, **body.model_dump())
@@ -979,16 +1017,20 @@ async def _attach_to_ticket(
     뒤따라온 메시지는 근거를 보태는 역할이다. 덮어쓰면 "로고 색 변경" 티켓이
     마지막 메시지 제목으로 바뀌어 사람이 추적을 잃는다.
     """
-    if message.id not in ticket.sourceMessageIds:
-        ticket.sourceMessageIds.append(message.id)
+    # 읽어 온 티켓이 오래됐어도 다른 후속 메시지와 사람이 정한 상태는 보존한다.
+    additions = {"sourceMessageIds": {"$each": [ticket.sourceMessageId, message.id]}}
+    changed = []
+    if message.id != ticket.sourceMessageId:
+        changed.append({"sourceMessageIds": {"$ne": message.id}})
     if item.requestQuote:
-        ticket.requestEvidence.append(
-            {"quote": item.requestQuote, "sourceMessageId": str(message.id)}
+        quote = {"quote": item.requestQuote, "sourceMessageId": str(message.id)}
+        additions["requestEvidence"] = quote
+        changed.append({"requestEvidence": {"$not": {"$elemMatch": quote}}})
+    if changed:
+        await ClientRequest.get_pymongo_collection().update_one(
+            {"_id": ticket.id, "ownerId": message.ownerId, "projectId": message.projectId, "$or": changed},
+            {"$addToSet": additions, "$set": {"solution": None, "updatedAt": _now()}},
         )
-    # 후속 고객 메시지가 붙으면 기존 솔루션은 더 이상 최신 맥락이 아니다.
-    ticket.solution = None
-    ticket.updatedAt = _now()
-    await ticket.save()
 
 
 def _category_from_title(title: str) -> TicketCategory:
@@ -1017,6 +1059,14 @@ async def _save_client_requests(
     ticketStatus는 건드리지 않는다. 사람이 done으로 바꿔둔 티켓이 재분석 때문에
     다시 열리면 안 된다.
     """
+    tickets = ClientRequest.get_pymongo_collection()
+    scope = {"ownerId": message.ownerId, "projectId": message.projectId, "sourceMessageId": message.id}
+    # 사람이 만든 티켓에는 분석 실행 ID가 없다. 같은 원문의 순번을 덮거나 삭제하지 않는다.
+    previous = {
+        row["requestOrdinal"]: row
+        async for row in tickets.find(scope, {"requestOrdinal": 1, "analysisRunId": 1})
+    }
+    manual = {number for number, row in previous.items() if not row.get("analysisRunId")}
     new_ordinal = 0
     for item in analyzed:
         if item.matchedTicketId:
@@ -1025,11 +1075,13 @@ async def _save_client_requests(
                 ClientRequest.ownerId == message.ownerId,
                 ClientRequest.projectId == message.projectId,
             )
-            if ticket is not None:
+            if ticket is not None and ticket.sourceMessageId != message.id:
                 await _attach_to_ticket(ticket, message, item)
                 continue
-            # 매칭된 티켓이 사라졌으면 새로 만든다.
+            # 같은 원문을 다시 분석해 자기 자신과 매칭된 경우도 해당 순번을 갱신한다.
 
+        while new_ordinal in manual:
+            new_ordinal += 1
         values = dict(
             analysisRunId=run.id,
             sourceChannel=message.sourceChannel,
@@ -1054,15 +1106,26 @@ async def _save_client_requests(
             ),
             updatedAt=_now(),
         )
-        existing = await ClientRequest.find_one(
-            ClientRequest.ownerId == message.ownerId,
-            ClientRequest.sourceMessageId == message.id,
-            ClientRequest.requestOrdinal == new_ordinal,
-        )
-        if existing:
-            for key, value in values.items():
-                setattr(existing, key, value)
-            await existing.save()
+        if new_ordinal in previous:
+            # 서버에서 갱신하는 순간의 후속 근거를 합친다. 달러로 시작하는 원문도 값으로 취급한다.
+            old_quotes = {"$ifNull": ["$requestEvidence", []]}
+            quotes = {"$concatArrays": [
+                {"$literal": values["requestEvidence"]},
+                {"$filter": {"input": old_quotes, "cond": {"$ne": ["$$this.sourceMessageId", str(message.id)]}}},
+            ]}
+            unchanged = {"$and": [
+                {"$eq": ["$summaryTitle", {"$literal": item.summaryTitle}]},
+                {"$eq": ["$requirement", {"$literal": item.summaryTitle}]},
+                {"$eq": [old_quotes, quotes]},
+            ]}
+            await tickets.update_one(
+                {**scope, "_id": previous[new_ordinal]["_id"]},
+                [{"$set": {
+                    **{key: {"$literal": value} for key, value in values.items()},
+                    "requestEvidence": quotes,
+                    "solution": {"$cond": [unchanged, "$solution", None]},
+                }}],
+            )
         else:
             await ClientRequest(
                 ownerId=message.ownerId,
@@ -1074,15 +1137,9 @@ async def _save_client_requests(
             ).insert()
         new_ordinal += 1
 
-    # 재분석에서 새 티켓 수가 줄면 앞선 분석이 남긴 카드를 지운다. 그대로 두면
-    # 원문에 없는 요청이 화면에 계속 남는다.
-    stale = await ClientRequest.find(
-        ClientRequest.ownerId == message.ownerId,
-        ClientRequest.sourceMessageId == message.id,
-        ClientRequest.requestOrdinal >= new_ordinal,
-    ).to_list()
-    for item in stale:
-        await item.delete()
+    stale = [row["_id"] for n, row in previous.items() if n >= new_ordinal and n not in manual]
+    if stale:
+        await tickets.delete_many({**scope, "_id": {"$in": stale}})
 
 
 async def analyze_source_run(run_id: str):
@@ -1254,7 +1311,6 @@ async def _store_material_original(material: ProjectMaterial, connection_id: str
 # Gmail API가 첨부 하나에 매기는 상한(25MB)보다 여유 있게 낮춰 둔다. 서버가
 # 큰 파일을 통째로 메모리에 올렸다가 S3에 넣는 비용을 줄이기 위해서다.
 # 이 크기를 넘는 첨부도 목록에는 남는다 — 원본만 못 받아올 뿐이다.
-MAX_GMAIL_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
 
 async def _store_gmail_attachment_original(
@@ -1304,7 +1360,7 @@ async def _fetch_gmail_material_live(material: ProjectMaterial, owner: User):
     if material.sizeBytes is not None and material.sizeBytes > MAX_GMAIL_ATTACHMENT_BYTES:
         return None
     connection = await latest_gmail_connection(str(owner.id))
-    if connection is None:
+    if connection is None or connection.externalId != material.connectionId:
         return None
     try:
         connection, token = await _gmail_connection_token(connection)
@@ -1394,7 +1450,7 @@ async def ask_git_repository(
     )
     if link is None or not link.repoFullName:
         return fail("먼저 이 프로젝트에 GitHub 저장소를 연결해 주세요.", 404)
-    # 사용자가 등록한 PAT를 먼저 쓰고, 없으면 서버 기본 토큰(공개 저장소)으로 떨어진다.
+    # 사용자 본인의 토큰이 없으면 공개 저장소만 조회한다.
     connection = await github_connection(str(current_user.id))
     token = access_token(connection) if connection else None
     answer = await ask_repository(
@@ -1550,10 +1606,9 @@ async def project_contract(project_id: PydanticObjectId, current_user: User | No
     project, error = await _project_or_404(project_id, current_user)
     if error:
         return error
-    contract = await Contract.find(Contract.ownerId == current_user.id, Contract.projectId == project.id).sort(-Contract.version).first_or_none()
+    contract = await ContractReview(current_user.id, project.id).current()
     if contract is None:
         return fail("등록된 계약이 없습니다.", 404)
-    from app.public_data import public_contract
     return ok(public_contract(contract))
 
 
@@ -1562,41 +1617,38 @@ async def create_project_contract(project_id: PydanticObjectId, body: ContractSt
     project, error = await _project_or_404(project_id, current_user)
     if error:
         return error
-    current = await Contract.find_one(Contract.ownerId == current_user.id, Contract.projectId == project.id, Contract.version == 1)
+    current = await ContractReview(current_user.id, project.id).current()
     if current is not None:
         return fail("이미 등록된 계약이 있습니다.", 409)
     if body.version != 1 or body.appliedRequirementId is not None:
         return fail("최초 계약은 1버전으로 등록해 주세요.")
     contract = Contract(**body.model_dump(), ownerId=current_user.id, projectId=project.id)
-    await contract.insert()
-    return ok(__import__("app.public_data", fromlist=["public_contract"]).public_contract(contract))
+    try:
+        await contract.insert()
+    except DuplicateKeyError:
+        return fail("이미 등록된 계약이 있습니다.", 409)
+    return ok(public_contract(contract))
 
 
-@router.post("/projects/{project_id}/contract/apply", tags=["agreement"])
-async def apply_project_contract(project_id: PydanticObjectId, body: ContractApplyRequest, current_user: User | None = Depends(get_current_user)):
+@router.post("/projects/{project_id}/contract/preview", tags=["agreement"])
+async def preview_project_contract(
+    project_id: PydanticObjectId,
+    body: PreviewRequest,
+    current_user: User | None = Depends(get_current_user),
+):
     project, error = await _project_or_404(project_id, current_user)
     if error:
         return error
-    requirement = await Requirement.find_one(Requirement.id == body.requirementId, Requirement.ownerId == current_user.id, Requirement.projectId == project.id)
-    if requirement is None:
-        return fail("해당 요구사항을 찾을 수 없습니다.", 404)
-    contract = await Contract.find(Contract.ownerId == current_user.id, Contract.projectId == project.id).sort(-Contract.version).first_or_none()
-    if contract is None:
-        return fail("등록된 계약이 없습니다.", 404)
-    applied = await Contract.find_one(Contract.ownerId == current_user.id, Contract.projectId == project.id, Contract.appliedRequirementId == str(body.requirementId))
-    if applied:
-        previous = await Contract.find_one(Contract.ownerId == current_user.id, Contract.projectId == project.id, Contract.version == applied.version - 1)
-        if previous:
-            from app.public_data import public_contract
-            return ok({"contract": public_contract(applied), "diff": diff_contract(previous, applied)})
-    try:
-        next_state = apply_to_contract(contract, requirement, str(requirement.id))
-    except ValueError as exc:
-        return fail(str(exc))
-    next_contract = Contract(**next_state.model_dump(), ownerId=current_user.id, projectId=project.id)
-    try:
-        await next_contract.insert()
-    except DuplicateKeyError:
-        return fail("계약이 동시에 변경됐습니다. 다시 시도해 주세요.", 409)
-    from app.public_data import public_contract
-    return ok({"contract": public_contract(next_contract), "diff": diff_contract(contract, next_state)})
+    return await ContractReview(current_user.id, project.id).review(body)
+
+
+@router.post("/projects/{project_id}/contract/apply", tags=["agreement"])
+async def apply_project_contract(
+    project_id: PydanticObjectId,
+    body: ApplyRequest,
+    current_user: User | None = Depends(get_current_user),
+):
+    project, error = await _project_or_404(project_id, current_user)
+    if error:
+        return error
+    return await ContractReview(current_user.id, project.id).review(body)

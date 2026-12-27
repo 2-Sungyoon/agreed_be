@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from types import SimpleNamespace
@@ -10,6 +11,8 @@ from infra.llm.harness import (
     AgentTool,
     StopReason,
     ToolRisk,
+    _execute_tool,
+    _parse_tool_arguments,
     run_agent_with_trace,
 )
 
@@ -157,6 +160,33 @@ class AgentHarnessTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([], executed)
         self.assertEqual("invalid_arguments", outcome.trace.tool_calls[0].status)
+
+    def test_search_keyword_length_is_checked_before_execution(self):
+        parameters = {"properties": {"keyword": {"type": "string", "maxLength": 2}}}
+        with self.assertRaises(ValueError):
+            _parse_tool_arguments('{"keyword":"세글자"}', parameters)
+
+    async def test_write_approval_timeout_and_non_boolean_result_fail_closed(self):
+        executed = []
+
+        async def update(arguments):
+            executed.append(arguments)
+            return "반영"
+
+        async def slow(*_):
+            await asyncio.sleep(10)
+            return True
+
+        async def ambiguous(*_):
+            return "false"
+
+        tool = AgentTool(name="update", description="변경", parameters={}, run=update, risk=ToolRisk.WRITE)
+        for callback, status in ((slow, "timeout"), (ambiguous, "approval_rejected")):
+            result = await _execute_tool(
+                tool=tool, arguments={}, approval_callback=callback, timeout_seconds=0.05, result_limit=100
+            )
+            self.assertEqual(status, result[1])
+        self.assertEqual([], executed)
 
     async def test_tool_budget_forces_bounded_conclusion(self):
         async def read(_):

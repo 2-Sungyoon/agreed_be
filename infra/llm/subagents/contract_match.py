@@ -10,11 +10,15 @@
 자료를 지정할 방법이 없다.
 """
 
+import re
+from dataclasses import dataclass, field
+from typing import Literal
+
 from beanie import PydanticObjectId
 
-from core.grounding import is_quote_in
+from core.grounding import is_quote_in, normalize
 from core.project_data import AiDecisionStatus
-from infra.llm.harness import AgentTool, run_agent
+from infra.llm.harness import DEFAULT_AGENT_POLICY, AgentTool, run_agent
 from infra.llm.prompts import CONTRACT_MATCH_SYSTEM_PROMPT
 from infra.llm.schemas import ContractMatchResult
 from models.contract import Contract
@@ -26,6 +30,19 @@ FALLBACK_DECISION: AiDecisionStatus = "OUT_OF_SCOPE_COORDINATION_REQUIRED"
 # 자료 검색이 한 번에 돌려주는 문서 수와 발췌 길이.
 _MAX_MATERIALS = 3
 _SNIPPET_CHARS = 600
+_MIN_QUOTE_CHARS = 8
+_CONTRACT_LOOKUP_REASONS = {
+    'missing': '등록된 계약이 없습니다. 계약을 등록한 뒤 범위를 확인해 주세요.',
+    'failed': '계약 조회에 실패했습니다. 다시 시도해 주세요.',
+}
+
+
+@dataclass
+class ContractEvidence:
+    # 떨어진 발췌 두 개를 이어 붙이면 원문에 없는 가짜 인용이 생길 수 있다.
+    shown: dict[str, list[str]] = field(default_factory=dict)
+    contract_state: Literal['not_read', 'missing', 'failed', 'partial', 'read'] = 'not_read'
+    contract_id: str | None = None
 
 
 async def _current_contract(
@@ -44,66 +61,98 @@ def _contract_text(contract: Contract) -> str:
     return "\n".join(lines)
 
 
+def _excerpt(body: str, keyword: str, limit: int) -> str:
+    """문서 중간에 있는 검색어도 앞뒤 맥락과 함께 보여준다."""
+    offset = body.find(keyword) if keyword else -1
+    if offset < 0:
+        return body[:limit]
+    start = min(max(0, offset - (limit - len(keyword)) // 2), max(0, len(body) - limit))
+    return body[start:start + limit]
+
+
 def _build_tools(
-    owner_id: PydanticObjectId, project_id: PydanticObjectId
-) -> tuple[list[AgentTool], dict[str, str]]:
+    owner_id: PydanticObjectId,
+    project_id: PydanticObjectId,
+    ticket_id: PydanticObjectId | None = None,
+) -> tuple[list[AgentTool], ContractEvidence]:
     """도구와, 도구가 내보인 문서 원문 모음을 함께 만든다.
 
     원문 모음은 나중에 모델이 옮겨 적은 인용을 코드가 다시 대조할 때 쓴다.
     도구가 보여주지 않은 문서를 근거로 댈 수는 없어야 한다.
     """
 
-    shown: dict[str, str] = {}
+    evidence = ContractEvidence()
+    result_limit = DEFAULT_AGENT_POLICY.max_tool_result_chars
 
     async def read_contract(_: dict) -> str:
-        contract = await _current_contract(owner_id, project_id)
+        try:
+            contract = await _current_contract(owner_id, project_id)
+        except Exception:
+            evidence.contract_state = 'failed'
+            raise
         if contract is None:
+            evidence.contract_state = 'missing'
             return "이 프로젝트에는 등록된 계약이 없습니다."
         text = _contract_text(contract)
-        shown[str(contract.id)] = text
-        return f"documentId={contract.id}\n{text}"
+        document_id = str(contract.id)
+        header = f"documentId={document_id}\n"
+        excerpt = text[:max(0, result_limit - len(header))]
+        evidence.shown[document_id] = [excerpt]
+        evidence.contract_id = document_id
+        evidence.contract_state = (
+            'read' if excerpt == text and any(s.strip() for s in contract.scope) else 'partial'
+        )
+        return header + excerpt
 
     async def search_materials(arguments: dict) -> str:
         keyword = str(arguments.get("keyword", "")).strip()
-        materials = (
-            await ProjectMaterial.find(
-                ProjectMaterial.ownerId == owner_id,
-                ProjectMaterial.projectId == project_id,
-            )
+        # 새 요청은 공용 자료만 본다. 기존 티켓은 해당 티켓 전용 자료도 볼 수 있다.
+        query = {
+            "ownerId": owner_id,
+            "projectId": project_id,
+            "ticketId": {"$in": [None, ticket_id]} if ticket_id is not None else None,
+        }
+        if keyword:
+            literal = {"$regex": re.escape(keyword)}
+            query["$or"] = [{"fileName": literal}, {"extractedText": literal}]
+        matched = await (
+            ProjectMaterial.find(query)
             .sort(-ProjectMaterial.communicatedAt)
+            .limit(_MAX_MATERIALS)
             .to_list()
         )
-        if not materials:
-            return "이 프로젝트에 등록된 자료가 없습니다."
-
-        matched = [
-            material
-            for material in materials
-            if not keyword
-            or keyword in material.fileName
-            or (material.extractedText and keyword in material.extractedText)
-        ][:_MAX_MATERIALS]
         if not matched:
-            return f"'{keyword}'와 관련된 자료를 찾지 못했습니다."
+            return "현재 요청에서 확인할 수 있는 자료를 찾지 못했습니다."
 
         blocks: list[str] = []
+        remaining = result_limit
         for material in matched:
             body = (material.extractedText or "").strip()
-            if body:
-                shown[str(material.id)] = body
-            blocks.append(
-                f"documentId={material.id}\n"
-                f"파일명: {material.fileName}\n"
+            document_id = str(material.id)
+            header = (
+                f"documentId={document_id}\n"
+                f"파일명: {material.fileName[:120]}\n"
                 f"종류: {material.documentType or '미분류'}\n"
-                f"본문: {body[:_SNIPPET_CHARS] if body else '(추출된 텍스트 없음)'}"
+                "본문: "
             )
-        return "\n\n".join(blocks)
+            separator = "\n\n" if blocks else ""
+            room = remaining - len(separator) - len(header)
+            if room <= 0:
+                break
+            excerpt = _excerpt(body, keyword, min(_SNIPPET_CHARS, room))
+            if excerpt:
+                evidence.shown.setdefault(document_id, []).append(excerpt)
+            display = excerpt if body else '(추출된 텍스트 없음)'[:room]
+            block = separator + header + display
+            blocks.append(block)
+            remaining -= len(block)
+        return "".join(blocks)
 
     tools = [
         AgentTool(
             name="read_contract",
             description="이 프로젝트의 현재 계약(최신 버전)의 범위·납기·금액을 읽는다. 인자는 없다.",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
             run=read_contract,
         ),
         AgentTool(
@@ -117,38 +166,44 @@ def _build_tools(
                 "properties": {
                     "keyword": {
                         "type": "string",
+                        "maxLength": 100,
                         "description": "찾을 키워드. 요청에서 핵심이 되는 단어 하나를 쓴다.",
                     }
                 },
                 "required": ["keyword"],
+                "additionalProperties": False,
             },
             run=search_materials,
         ),
     ]
-    return tools, shown
+    return tools, evidence
 
 
-def _verify(result: ContractMatchResult, shown: dict[str, str]) -> ContractMatchResult:
-    """모델이 옮겨 적은 근거를 코드가 다시 대조한다. L2 규칙을 문서에 적용한 것이다.
+class ContractReviewInterrupted(ContractMatchResult):
+    """조회/실행 실패로 보류한 결과. 모델이 정하는 판정 필드와 분리한다."""
 
-    도구가 보여준 적 없는 문서를 대거나, 인용문이 그 문서에 실제로 없으면 근거를
-    버린다. 근거가 사라졌는데 판정이 초록이었다면 주황으로 내린다. 빨강은 그대로
-    둔다. 계약 밖 변경이라는 판단은 계약에 없다는 사실 자체가 근거이기 때문이다.
-    """
 
-    source = shown.get(result.documentId, "")
-    if source and is_quote_in(source, result.documentQuote):
+def _review_needed(reason: str, *, interrupted: bool = False) -> ContractMatchResult:
+    result = ContractReviewInterrupted if interrupted else ContractMatchResult
+    return result(decision=FALLBACK_DECISION, reason=reason)
+
+
+def _verify(result: ContractMatchResult, evidence: ContractEvidence) -> ContractMatchResult:
+    """판정과 인용을 조회 상태 및 실제 반환 구간과 함께 확인한다."""
+    if reason := _CONTRACT_LOOKUP_REASONS.get(evidence.contract_state):
+        return _review_needed(reason, interrupted=evidence.contract_state == 'failed')
+
+    if result.decision == 'EXTRA_REQUEST' and (
+        evidence.contract_state != 'read' or result.documentId != evidence.contract_id
+    ):
+        return _review_needed('현재 계약의 전체 범위와 근거 조항을 확인한 뒤 범위 밖 여부를 판단해 주세요.')
+
+    excerpts = evidence.shown.get(result.documentId, [])
+    if len(normalize(result.documentQuote)) >= _MIN_QUOTE_CHARS and any(
+        is_quote_in(excerpt, result.documentQuote) for excerpt in excerpts
+    ):
         return result
-
-    decision = result.decision
-    if decision == "IN_SCOPE_ACTION_REQUIRED":
-        decision = FALLBACK_DECISION
-    return ContractMatchResult(
-        decision=decision,
-        reason=result.reason,
-        documentQuote="",
-        documentId="",
-    )
+    return _review_needed('조회한 구간에서 판정을 뒷받침할 인용을 확인하지 못했습니다. 근거를 다시 확인해 주세요.')
 
 
 async def match_against_contract(
@@ -158,6 +213,7 @@ async def match_against_contract(
     summary_title: str,
     request_quote: str,
     raw_text: str,
+    ticket_id: PydanticObjectId | None = None,
 ) -> ContractMatchResult:
     """요청 한 건을 계약·자료와 대조해 3색 판정을 돌려준다.
 
@@ -165,7 +221,7 @@ async def match_against_contract(
     예외를 위로 던지지 않는다. 판정 하나가 실패해도 나머지 요청은 살아야 한다.
     """
 
-    tools, shown = _build_tools(owner_id, project_id)
+    tools, evidence = _build_tools(owner_id, project_id, ticket_id)
     task = (
         f"요청 요약: {summary_title}\n"
         f"요청 근거 문장: {request_quote or '(없음)'}\n\n"
@@ -183,8 +239,7 @@ async def match_against_contract(
         result = None
 
     if result is None:
-        return ContractMatchResult(
-            decision=FALLBACK_DECISION,
-            reason="확인 가능한 근거가 부족합니다.",
-        )
-    return _verify(result, shown)
+        return _review_needed(_CONTRACT_LOOKUP_REASONS.get(
+            evidence.contract_state, '자동 계약 대조를 완료하지 못했습니다. 다시 시도하거나 직접 확인해 주세요.'
+        ), interrupted=evidence.contract_state != 'missing')
+    return _verify(result, evidence)

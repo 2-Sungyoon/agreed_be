@@ -1,79 +1,55 @@
 from datetime import datetime
 from types import SimpleNamespace
-from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from app.api.projects import _count_unanswered_messages, _project_card
-
-
-class ProjectMessageCountTest(TestCase):
-    def test_counts_only_messages_without_sent_decision(self):
-        messages = [SimpleNamespace(id="message-1"), SimpleNamespace(id="message-2")]
-        decisions = [
-            SimpleNamespace(sourceMessageId="message-1", sentAt=datetime(2026, 8, 26)),
-            SimpleNamespace(sourceMessageId="message-2", sentAt=None),
-        ]
-
-        self.assertEqual(_count_unanswered_messages(messages, decisions), 1)
-
-    def test_does_not_double_count_message_with_multiple_requests(self):
-        messages = [SimpleNamespace(id="message-1")]
-        decisions = [
-            SimpleNamespace(sourceMessageId="message-1", sentAt=None),
-            SimpleNamespace(sourceMessageId="message-1", sentAt=None),
-        ]
-
-        self.assertEqual(_count_unanswered_messages(messages, decisions), 1)
-
-    def test_any_sent_decision_marks_source_message_answered(self):
-        messages = [SimpleNamespace(id="message-1")]
-        decisions = [
-            SimpleNamespace(sourceMessageId="message-1", sentAt=None),
-            SimpleNamespace(sourceMessageId="message-1", sentAt=datetime(2026, 8, 26)),
-        ]
-
-        self.assertEqual(_count_unanswered_messages(messages, decisions), 0)
+from app.api.projects import _project_cards
 
 
 class ProjectCardCountTest(IsolatedAsyncioTestCase):
-    async def test_exposes_active_tickets_and_unanswered_messages_separately(self):
-        project = SimpleNamespace(
-            id="project-1",
-            clientEmail="client@example.com",
-        )
-        with (
-            patch(
-                "app.api.projects._active_ticket_count",
-                new=AsyncMock(return_value=2),
-            ),
-            patch(
-                "app.api.projects._unanswered_message_count",
-                new=AsyncMock(return_value=5),
-            ),
-            patch(
-                "app.api.projects.public_project",
-                return_value={"updatedAt": "2026-08-26T00:00:00Z"},
-            ),
-            patch(
-                "app.api.projects.ProjectSourceLink",
-                new=SimpleNamespace(
-                    ownerId=None,
-                    projectId=None,
-                    sourceChannel=None,
-                    find_one=AsyncMock(return_value=None),
-                ),
-            ),
-            patch(
-                "app.api.projects.SourceMessage",
-                new=SimpleNamespace(
-                    ownerId=None,
-                    projectId=None,
-                    direction=None,
-                    find_one=AsyncMock(return_value=None),
-                ),
-            ),
+    async def asyncSetUp(self):
+        self.projects = [SimpleNamespace(id=n, clientEmail=None) for n in range(30)]
+        self.queries = []
+        for model, rows in (
+            ("ClientRequest", [{"_id": 1, "active": 2}]),
+            ("ProjectSourceLink", [{"_id": 1, "repo": "sample/project"}]),
+            ("SourceMessage", [{"_id": 1, "unanswered": 5, "last": " 확인 ", "occurred": datetime(2026, 8, 26)}]),
         ):
-            card = await _project_card(project, "owner-1")
+            aggregate = self.enterContext(patch(f"app.api.projects.{model}.aggregate"))
+            aggregate.return_value.to_list = AsyncMock(return_value=rows)
+            self.queries.append(aggregate)
+        self.enterContext(patch(
+            "app.api.projects.public_project",
+            side_effect=lambda p, count: {"id": p.id, "updatedAt": "최근 변경", "unansweredRequestCount": count},
+        ))
 
-        self.assertEqual(card["activeTicketCount"], 2)
-        self.assertEqual(card["unansweredMessageCount"], 5)
+    async def test_empty_list_skips_aggregations(self):
+        self.assertEqual([], await _project_cards([], "owner"))
+        for query in self.queries:
+            query.assert_not_called()
+
+    async def test_thirty_projects_use_three_scoped_aggregations_in_input_order(self):
+        cards = await _project_cards(self.projects, "owner")
+        self.assertEqual(list(range(30)), [c["id"] for c in cards])
+        for query in self.queries:
+            query.assert_called_once()
+            match = query.call_args.args[0][0]["$match"]
+            self.assertEqual("owner", match["ownerId"])
+            self.assertEqual(list(range(30)), match["projectId"]["$in"])
+
+    async def test_counts_and_latest_inbound_message(self):
+        card = (await _project_cards(self.projects, "owner"))[1]
+        self.assertEqual(2, card["activeTicketCount"])
+        self.assertEqual(2, card["unansweredRequestCount"])
+        self.assertEqual(5, card["unansweredMessageCount"])
+        self.assertEqual("확인", card["lastMessage"])
+        self.assertEqual("2026-08-26T00:00:00Z", card["lastMessageAt"])
+        self.assertEqual("sample/project", card["githubRepo"])
+
+    async def test_no_data_uses_updated_at_and_zero_counts(self):
+        card = (await _project_cards(self.projects, "owner"))[0]
+        self.assertEqual(0, card["activeTicketCount"])
+        self.assertEqual(0, card["unansweredMessageCount"])
+        self.assertEqual("최근 변경", card["lastMessageAt"])
+        self.assertEqual("", card["lastMessage"])
+        self.assertIsNone(card["githubRepo"])

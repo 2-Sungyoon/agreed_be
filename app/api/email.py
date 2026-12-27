@@ -29,6 +29,8 @@ from infra.integrations import IntegrationError
 from infra.integrations.gmail import (
     GMAIL_SCOPES,
     GmailAuthError,
+    GmailPayloadTooLarge,
+    MAX_GMAIL_ATTACHMENT_BYTES,
     build_auth_url,
     exchange_code,
     fetch_message_attachment,
@@ -41,9 +43,6 @@ from models.integration import IntegrationConnection
 from models.user import User
 
 router = APIRouter(prefix="/email", tags=["email"])
-
-# Gmail API가 첨부 하나에 매기는 상한(25MB)보다 여유 있게 낮춰 둔다.
-MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
 
 class EmailMessagesRequest(BaseModel):
@@ -267,10 +266,12 @@ async def gmail_attachment(
         )
     except (GmailAuthError, TokenEncryptionError):
         return Response("Gmail 연결이 끊어졌습니다. Gmail을 다시 연결해 주세요.", status_code=401)
+    except GmailPayloadTooLarge:
+        return Response("첨부 파일이 허용 크기를 넘었습니다.", status_code=400)
     except IntegrationError:
         return Response("파일을 가져오지 못했습니다.", status_code=502)
 
-    if len(downloaded.content) > MAX_ATTACHMENT_BYTES:
+    if len(downloaded.content) > MAX_GMAIL_ATTACHMENT_BYTES:
         return Response("10MB가 넘는 파일은 미리 볼 수 없습니다.", status_code=400)
 
     # Slack 파일 응답(app/api/slack.py)과 같은 정책이다. 이미지 몇 종만 inline을

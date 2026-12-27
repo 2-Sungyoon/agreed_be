@@ -95,6 +95,8 @@ def consume_oauth_state(
         owner_id
         and returned_state
         and stored_state
+        and returned_state.isascii()
+        and stored_state.isascii()
         and secrets.compare_digest(returned_state, stored_state)
     ):
         return False

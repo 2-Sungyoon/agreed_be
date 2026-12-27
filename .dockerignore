@@ -1,6 +1,9 @@
 .git
 .github
 .venv
+.venv-graph
+scripts/compare_solution_graph.py
+scripts/benchmark_solution_recovery.py
 __pycache__
 *.py[cod]
 .env
@@ -11,3 +14,8 @@ __pycache__
 .terraform.lock.hcl
 .DS_Store
 *.log
+
+*.pem
+*.key
+*.p12
+*.pfx

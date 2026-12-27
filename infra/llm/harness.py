@@ -23,6 +23,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Generic, TypeVar
@@ -177,7 +178,7 @@ def _parse_tool_arguments(raw_arguments: str, parameters: dict[str, Any]) -> dic
     """도구 실행 전에 provider 인자를 JSON Schema의 핵심 제약으로 검증한다.
 
     도구 스키마 전체를 해석하는 범용 validator가 아니라 이 저장소에서 쓰는
-    object/required/type/enum/additionalProperties 경계를 강제한다.
+    object/required/type/enum/maxLength/additionalProperties 경계를 강제한다.
     """
 
     value = json.loads(raw_arguments or "{}", parse_constant=_reject_json_constant)
@@ -204,6 +205,8 @@ def _parse_tool_arguments(raw_arguments: str, parameters: dict[str, Any]) -> dic
             choices = expected if isinstance(expected, list) else [expected]
             if not any(_matches_json_type(item, choice) for choice in choices):
                 raise ValueError(f"{name} 인자 형식이 올바르지 않습니다.")
+        if isinstance(item, str) and "maxLength" in spec and len(item) > spec["maxLength"]:
+            raise ValueError(f"{name} 인자가 허용 길이를 초과했습니다.")
         if "enum" in spec and item not in spec["enum"]:
             raise ValueError(f"{name} 인자가 허용 목록에 없습니다.")
     return value
@@ -296,14 +299,24 @@ async def _execute_tool(
         if approval_callback is None:
             return "쓰기 도구는 사람의 승인이 필요합니다.", "approval_required", 0, 0
         try:
-            approved = await approval_callback(tool, arguments)
+            approved = await asyncio.wait_for(
+                approval_callback(tool, deepcopy(arguments)), timeout=timeout_seconds
+            )
+        except TimeoutError:
+            elapsed = int((time.monotonic() - started) * 1000)
+            return "승인 대기 시간이 초과되었습니다.", "timeout", elapsed, 0
         except Exception:
             approved = False
-        if not approved:
+        if approved is not True:
             return "사람이 쓰기 작업을 승인하지 않았습니다.", "approval_rejected", 0, 0
 
+    # 승인에 쓴 시간도 도구 실행 예산에 포함한다.
+    remaining = timeout_seconds - (time.monotonic() - started)
+    if remaining <= 0:
+        elapsed = int((time.monotonic() - started) * 1000)
+        return "도구 실행 시간이 초과되었습니다.", "timeout", elapsed, 0
     try:
-        result = await asyncio.wait_for(tool.run(arguments), timeout=max(timeout_seconds, 0.001))
+        result = await asyncio.wait_for(tool.run(arguments), timeout=remaining)
     except TimeoutError:
         elapsed = int((time.monotonic() - started) * 1000)
         return "도구 실행 시간이 초과되었습니다.", "timeout", elapsed, 0

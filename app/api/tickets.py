@@ -93,6 +93,7 @@ async def _remove_created_target(
     created = await ClientRequest.find_one(
         ClientRequest.id == decision.targetTicketId,
         ClientRequest.ownerId == decision.ownerId,
+        ClientRequest.projectId == decision.projectId,
         ClientRequest.sourceMessageId == decision.sourceMessageId,
     )
     if created:
@@ -282,6 +283,8 @@ async def _routed_messages(
     source_ids = set(ticket.sourceMessageIds or [ticket.sourceMessageId])
     source_ids.add(ticket.sourceMessageId)
     for decision in decisions:
+        if decision.projectId != ticket.projectId:
+            continue
         if decision.targetTicketId == ticket.id:
             source_ids.add(decision.sourceMessageId)
         elif decision.requestId == ticket.id and decision.handling == "create":
@@ -290,6 +293,7 @@ async def _routed_messages(
         return []
     return await SourceMessage.find(
         SourceMessage.ownerId == owner_id,
+        SourceMessage.projectId == ticket.projectId,
         {"_id": {"$in": list(source_ids)}},
     ).sort(SourceMessage.occurredAt).to_list()
 
@@ -299,7 +303,7 @@ def _decision_for(
 ) -> TicketDecision | None:
     return next((
         item for item in decisions
-        if item.sourceMessageId == source_id
+        if item.projectId == ticket.projectId and item.sourceMessageId == source_id
         and (item.requestId == ticket.id or item.targetTicketId == ticket.id)
     ), None)
 
@@ -380,7 +384,9 @@ async def ticket_detail(
     project = await Project.find_one(Project.id == ticket.projectId, Project.ownerId == current_user.id)
     if project is None:
         return fail("프로젝트를 찾을 수 없습니다.", 404)
-    decisions = await TicketDecision.find(TicketDecision.ownerId == current_user.id).to_list()
+    decisions = await TicketDecision.find(
+        TicketDecision.ownerId == current_user.id, TicketDecision.projectId == ticket.projectId
+    ).to_list()
     messages = await _routed_messages(ticket, current_user.id, decisions)
     work_item = await _work_item(ticket, current_user.id, decisions)
     history: list[dict[str, Any]] = []
@@ -446,6 +452,7 @@ async def save_decision(
         return fail("판단 입력값이 너무 깁니다.", 400)
     existing = await TicketDecision.find_one(
         TicketDecision.ownerId == current_user.id,
+        TicketDecision.projectId == ticket.projectId,
         TicketDecision.requestId == ticket.id,
         TicketDecision.sourceMessageId == message.id,
     )
@@ -464,7 +471,10 @@ async def save_decision(
             return fail("새 티켓을 만들 제목과 요구사항이 필요합니다.", 400)
         target = None
         if existing and existing.handling == "create" and existing.targetTicketId:
-            target = await _owned_ticket(existing.targetTicketId, current_user.id)
+            target = await ClientRequest.find_one(
+                ClientRequest.id == existing.targetTicketId, ClientRequest.ownerId == current_user.id,
+                ClientRequest.projectId == ticket.projectId,
+            )
         if target is None:
             target = ClientRequest(
                 ownerId=current_user.id, projectId=ticket.projectId,
@@ -480,12 +490,23 @@ async def save_decision(
             )
             await target.insert()
         else:
-            target.summaryTitle = proposal.title
-            target.category = proposal.category
-            target.requirement = proposal.requirement
-            target.currentSummary = proposal.summary
-            target.updatedAt = _now()
-            await target.save()
+            # 분류와 표시용 요약만 바꾼 경우 보관 중인 분석은 그대로 둔다.
+            title = {"$literal": proposal.title}
+            requirement = {"$literal": proposal.requirement}
+            unchanged = {"$and": [
+                {"$eq": ["$summaryTitle", title]},
+                {"$eq": [{"$ifNull": ["$requirement", ""]}, requirement]},
+            ]}
+            result = await ClientRequest.get_pymongo_collection().update_one(
+                {"_id": target.id, "ownerId": current_user.id, "projectId": ticket.projectId},
+                [{"$set": {
+                    "summaryTitle": title, "requirement": requirement, "category": proposal.category,
+                    "currentSummary": {"$literal": proposal.summary}, "updatedAt": _now(),
+                    "solution": {"$cond": [unchanged, "$solution", None]},
+                }}],
+            )
+            if not result.matched_count:
+                return fail("티켓이 변경됐습니다. 다시 확인해 주세요.", 409)
     elif body.handling == "ignore":
         await _remove_created_target(existing, ticket.id)
         target = None
@@ -522,6 +543,7 @@ async def mark_sent(
         return fail("티켓을 찾을 수 없습니다.", 404)
     decision = await TicketDecision.find_one(
         TicketDecision.ownerId == current_user.id,
+        TicketDecision.projectId == ticket.projectId,
         TicketDecision.requestId == ticket.id,
         TicketDecision.sourceMessageId == body.sourceMessageId,
     )

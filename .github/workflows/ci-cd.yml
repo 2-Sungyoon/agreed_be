@@ -16,8 +16,18 @@ env:
 
 jobs:
   test:
-    name: Python compile and OpenAPI check
+    name: Python tests and OpenAPI check
     runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 })'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v4
 
@@ -25,11 +35,32 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check tracked configuration filenames
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from subprocess import check_output
+
+          for raw in check_output(["git", "ls-files", "-z"]).split(b"\0"):
+              name = Path(raw.decode(errors="replace")).name.lower()
+              if name == ".env.example":
+                  continue
+              if name == ".env" or name.startswith(".env.") or name.endswith((".pem", ".key", ".p12", ".pfx")):
+                  raise SystemExit("Private configuration or key filename in tracked files")
+          PY
+
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
 
       - name: Compile
         run: python -m compileall -q app core infra models scripts
+
+      - name: Unit and MongoDB integration tests
+        env:
+          AGREED_TEST_MONGO_PORT: "27017"
+        run: python -m unittest discover -s tests -v
 
       - name: OpenAPI smoke test
         run: |
@@ -41,6 +72,10 @@ jobs:
               "/api/health",
               "/api/auth/demo-session",
               "/api/projects",
+              "/api/contract/preview",
+              "/api/contract/apply",
+              "/api/projects/{project_id}/contract/preview",
+              "/api/projects/{project_id}/contract/apply",
               "/api/projects/{project_id}/source-links/{source_link_id}/sync",
           }
           missing = required.difference(paths)

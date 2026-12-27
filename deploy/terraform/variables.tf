@@ -81,6 +81,12 @@ variable "slack_redirect_uri" {
   type = string
 }
 
+variable "solution_checkpoint_enabled" {
+  type        = bool
+  description = "티켓 분석 중단 시 두 단계의 암호화된 결과를 최대 10분 재사용"
+  default     = false
+}
+
 variable "demo_session_enabled" {
   type        = bool
   description = "로그인 화면 전 Swagger demo-session. 운영에서는 false 권장."

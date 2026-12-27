@@ -16,14 +16,15 @@ from infra.llm.prompts import (
 from infra.llm.schemas import FeasibilityResult, ImpactAnalysisResult
 
 
-def _status_block(status: DevelopmentStatus | None) -> str:
+def format_development_status(status: DevelopmentStatus | None) -> str:
     """개발 현황을 프롬프트에 넣을 형태로 만든다.
 
-    저장소가 연결되지 않았으면 그 사실을 명시한다. 비워 두면 모델이 코드를
-    확인한 것처럼 지어내기 쉽다.
+    조회하지 못한 경우 코드가 정한 사유를 전달한다.
     """
     if status is None:
-        return "(연결된 저장소가 없어 현재 구현 상태를 확인하지 못했다)"
+        return '현재 구현 상태가 확인되지 않았습니다.'
+    if status.lookupStatus not in (None, 'confirmed'):
+        return status.currentState
     lines = [
         f"- 대상 기능: {status.targetFeature or '확인 못 함'}",
         f"- 현재 상태: {status.currentState or '확인 못 함'}",
@@ -38,7 +39,7 @@ def _status_block(status: DevelopmentStatus | None) -> str:
 def _task(summary_title: str, requirement: str, status: DevelopmentStatus | None) -> str:
     return (
         f"## 클라이언트 요청\n{summary_title}\n{requirement}\n\n"
-        f"## 확인된 개발 현황\n{_status_block(status)}"
+        f"## 개발 현황 조회 결과\n{format_development_status(status)}"
     )
 
 
@@ -48,6 +49,8 @@ async def build_impact_analysis(
     requirement: str = "",
     development_status: DevelopmentStatus | None = None,
 ) -> ImpactAnalysis | None:
+    if development_status is None or development_status.lookupStatus not in (None, 'confirmed'):
+        return None
     result = await run_json(
         system_prompt=IMPACT_ANALYSIS_SYSTEM_PROMPT,
         user_content=_task(summary_title, requirement, development_status),
@@ -63,20 +66,22 @@ async def build_feasibility(
     summary_title: str,
     requirement: str = "",
     development_status: DevelopmentStatus | None = None,
-) -> Feasibility:
-    """작업 가능 여부. 실패하면 needs_clarification으로 떨어진다.
+) -> Feasibility | None:
+    """작업 가능 여부. 호출 실패는 None으로 알려 호출부에서 확인 필요로 처리한다.
 
     모델을 못 불렀다고 feasible이라고 답하면 사람이 잘못된 확신을 갖는다.
     확인하지 못했다는 사실이 남아야 한다.
     """
+    if development_status is None or development_status.lookupStatus not in (None, 'confirmed'):
+        return Feasibility(
+            verdict='needs_clarification', reason=format_development_status(development_status)
+        )
     result = await run_json(
         system_prompt=FEASIBILITY_SYSTEM_PROMPT,
         user_content=_task(summary_title, requirement, development_status),
         schema=FeasibilityResult,
     )
     if result is None:
-        return Feasibility(
-            verdict="needs_clarification",
-            reason="자동 판단을 하지 못했습니다. 직접 확인이 필요합니다.",
-        )
+        # 호출 실패와 정상적인 확인 요청은 호출부에서 구분한다.
+        return None
     return Feasibility(**result.model_dump())

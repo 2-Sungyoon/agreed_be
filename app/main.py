@@ -3,16 +3,18 @@ from contextlib import asynccontextmanager
 
 from beanie import init_beanie
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo import AsyncMongoClient
+from pymongo.errors import OperationFailure
 
 from app.api import (
     analyze, auth, contract, email, github, projects, requirement_analysis, requirements, slack,
     tickets,
 )
-from app.auth import SESSION_COOKIE_NAME
+from app.api_boundary import ApiBoundary, TOO_LARGE
 from app.openapi import API_DESCRIPTION, OPENAPI_TAGS, configure_openapi
 from app.response import fail, ok
 from models import Contract, DOCUMENT_MODELS
@@ -52,27 +54,35 @@ async def lifespan(_: FastAPI):
     client = AsyncMongoClient(MONGODB_URL, serverSelectionTimeoutMS=3000)
     try:
         database = client[MONGODB_DB]
-        # projectId 도입으로 계약 unique key가 owner 전역에서 project 범위로 바뀌었다.
-        # 기존 인덱스만 제거하고 데이터는 건드리지 않는다. 새 인덱스는 init_beanie가 만든다.
+        # 새 고유 인덱스 생성에 성공한 뒤 기존의 더 넓은 제약만 해제한다.
+        await init_beanie(database=database, document_models=DOCUMENT_MODELS)
         contracts = database[Contract.Settings.name]
         existing_indexes = await (await contracts.list_indexes()).to_list()
-        legacy_keys = {
-            ("ownerId", "version"),
-            ("ownerId", "appliedRequirementId"),
+        legacy_indexes = {
+            "ownerId_1_version_1": ("ownerId", "version"),
+            "ownerId_1_appliedRequirementId_1": ("ownerId", "appliedRequirementId"),
         }
         for index in existing_indexes:
-            key = tuple(index.get("key", {}).keys())
-            partial = index.get("partialFilterExpression", {})
-            if key in legacy_keys and "projectId" not in partial and index.get("name"):
+            key = tuple(index["key"])
+            if not index.get("unique") or legacy_indexes.get(index["name"]) != key:
+                continue
+            if "projectId" in index.get("partialFilterExpression", {}):
+                continue
+            try:
                 await contracts.drop_index(index["name"])
-        await init_beanie(database=database, document_models=DOCUMENT_MODELS)
-    except Exception as error:
+            except OperationFailure as error:
+                if error.code != 27:  # 다른 서버가 먼저 정리한 경우만 허용한다.
+                    raise
+    except Exception:
+        await client.close()
         # Atlas URI에는 비밀번호가 포함될 수 있으므로 연결 문자열을 로그에 쓰지 않는다.
         raise RuntimeError(
             "MongoDB에 연결하지 못했습니다. 연결 정보와 서버 상태를 확인해 주세요."
-        ) from error
-    yield
-    await client.close()
+        ) from None
+    try:
+        yield
+    finally:
+        await client.close()
 
 
 app = FastAPI(
@@ -86,6 +96,8 @@ app = FastAPI(
         {"url": "http://localhost:8000", "description": "로컬"},
     ],
 )
+
+app.add_middleware(ApiBoundary, origins=CORS_ORIGINS)
 
 # 프론트엔드(3000)와 API(8000)가 다른 출처라 CORS가 없으면 브라우저가 전부 막는다.
 app.add_middleware(
@@ -103,17 +115,12 @@ async def request_validation_error(_: Request, __: RequestValidationError):
     return fail("입력값 형식을 확인해 주세요.", 422)
 
 
-@app.middleware("http")
-async def reject_cross_origin_cookie_writes(request: Request, call_next):
-    """SameSite=None 배포에서도 다른 사이트의 cookie-auth 변경 요청을 막는다."""
+@app.exception_handler(HTTPException)
+async def http_error(request: Request, error: HTTPException):
+    if error.status_code == 413:
+        return fail(TOO_LARGE, 413)
+    return await http_exception_handler(request, error)
 
-    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.cookies.get(
-        SESSION_COOKIE_NAME
-    ):
-        origin = request.headers.get("origin")
-        if origin and origin.rstrip("/") not in CORS_ORIGINS:
-            return fail("허용되지 않은 출처의 요청입니다.", 403)
-    return await call_next(request)
 
 app.include_router(auth.router, prefix="/api")
 app.include_router(analyze.router, prefix="/api")
